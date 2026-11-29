@@ -1,27 +1,39 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { Transformer } from 'markmap-lib';
-	import { Markmap } from 'markmap-view';
+	import { Markmap, defaultColorFn, type IMarkmapOptions } from 'markmap-view';
 	import { sanitizeInlineHtml } from '$lib/services/safeHtml';
 
-	let { markdown = '', theme = 'light' }: { markdown: string; theme?: 'light' | 'dark' } = $props();
+	type Theme = 'light' | 'dark';
 
-	let svgEl: SVGSVGElement | undefined = $state();
-	let mm: Markmap | null = $state(null);
-	let transformer = $state(new Transformer());
+	let { markdown = '', theme = 'light' }: { markdown: string; theme?: Theme } = $props();
 
 	// ── Markmap rendering ──
 
-	function buildMarkmapOptions() {
+	const DARK_PALETTE = ['#4FC3F7', '#81C784', '#FFB74D', '#E57373', '#BA68C8', '#4DD0E1'];
+	type ColorFn = NonNullable<IMarkmapOptions['color']>;
+
+	// Markmap.setOptions() merges by spread: an omitted key keeps the previous
+	// value and an explicit `undefined` overwrites the default. So the light theme
+	// has to pass markmap's own default color function explicitly — with
+	// `color: undefined` the layout throws "color is not a function", every node
+	// stays at 0x0 (nothing on screen, PNG/SVG export has no labels), and after a
+	// dark render the dark palette would survive a switch back to light.
+	function buildMarkmapOptions(t: Theme): { duration: number; color: ColorFn } {
 		return {
-			color: theme === 'dark'
-				? (() => {
-						const palette = ['#4FC3F7', '#81C784', '#FFB74D', '#E57373', '#BA68C8', '#4DD0E1'];
-						return (node: any) => palette[node.state?.depth % palette.length] ?? '#4FC3F7';
-					})()
-				: undefined,
+			duration: 300,
+			color:
+				t === 'dark'
+					? (node) => DARK_PALETTE[(node.state?.depth ?? 0) % DARK_PALETTE.length] ?? DARK_PALETTE[0]
+					: (node) => defaultColorFn(node.state?.path ?? '')
 		};
 	}
+
+	let svgEl: SVGSVGElement | undefined = $state();
+	// Kept raw (never proxied) so the library always works on its real instance.
+	let mm: Markmap | null = $state.raw(null);
+	const transformer = new Transformer();
+	let appliedTheme: Theme | null = null;
 
 	// markmap-view renders node.content via innerHTML, so every node text must
 	// be sanitized before it reaches setData().
@@ -32,39 +44,45 @@
 		for (const child of node.children ?? []) sanitizeTree(child);
 	}
 
-	function renderData() {
-		if (!mm || !markdown) return;
-		const { root } = transformer.transform(markdown);
+	// markmap-view 0.18: setData() is async and lays out in a later animation frame, so the
+	// fit has to wait for it — calling fit() right after setData() measures an empty layout
+	// (every node at 0x0, and the PNG/SVG export has no labels to copy).
+	async function renderData(md: string, current: Markmap) {
+		const { root } = transformer.transform(md);
 		sanitizeTree(root as MarkmapNode);
-		mm.setData(root);
-		mm.fit();
+		await current.setData(root);
+		// the instance was destroyed (or replaced) while markmap was laying out
+		if (mm === current) await current.fit();
 	}
 
-	onMount(() => {
-		if (!svgEl) return;
-		mm = Markmap.create(svgEl, { duration: 300 });
-		renderData();
-
+	// (Re)create the instance whenever the <svg> appears or disappears ({#if markdown}).
+	// Effects run after mount, so no onMount render is needed. `theme` is only read
+	// through untrack() for the initial colors: a theme change must re-render, not
+	// recreate the instance.
+	$effect(() => {
+		const el = svgEl;
+		if (!el) return;
+		const inst = Markmap.create(el, buildMarkmapOptions(untrack(() => theme)));
+		mm = inst;
+		appliedTheme = untrack(() => theme);
 		return () => {
-			mm?.destroy();
-			mm = null;
+			inst.destroy();
+			if (mm === inst) mm = null;
 		};
 	});
 
+	// The single place that re-renders: markdown, theme and mm are read synchronously
+	// here, so every change (and the mount) runs exactly one transform + layout.
 	$effect(() => {
-		// Track markdown changes
-		markdown;
-		if (mm) renderData();
-	});
-
-	$effect(() => {
-		// Track theme changes
-		theme;
-		if (mm) {
-			mm.setOptions(buildMarkmapOptions());
-			mm.setData(mm.getData());
-			mm.fit();
+		const md = markdown;
+		const t = theme;
+		const current = mm;
+		if (!current || !md) return;
+		if (t !== appliedTheme) {
+			current.setOptions(buildMarkmapOptions(t));
+			appliedTheme = t;
 		}
+		void renderData(md, current);
 	});
 
 	// ── Exports ──
@@ -218,9 +236,15 @@
 		return { svgString, width, height };
 	}
 
+	// Happens when the map has no laid-out labels (empty markdown, layout not run yet).
+	const NOTHING_TO_EXPORT = '[MindmapViewer] export: nothing to export, the mind map has no laid-out labels';
+
 	function exportPNG() {
 		const portable = buildPortableSvg();
-		if (!portable) return;
+		if (!portable) {
+			console.error(NOTHING_TO_EXPORT);
+			return;
+		}
 
 		const { svgString, width, height } = portable;
 		const url = URL.createObjectURL(new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' }));
@@ -257,7 +281,10 @@
 
 	function exportSVG() {
 		const portable = buildPortableSvg();
-		if (!portable) return;
+		if (!portable) {
+			console.error(NOTHING_TO_EXPORT);
+			return;
+		}
 		const blob = new Blob([portable.svgString], { type: 'image/svg+xml;charset=utf-8' });
 		downloadBlob(blob, 'mindmap.svg');
 	}

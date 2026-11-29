@@ -12,10 +12,6 @@ from pathlib import Path
 KNOWN_ERRORS = Counter(
     {
         (
-            "src/lib/components/MindmapViewer.svelte",
-            "Property 'getData' does not exist on type 'Markmap'. Did you mean 'setData'?",
-        ): 1,
-        (
             "src/routes/autoflow/+page.svelte",
             "Argument of type 'string | undefined' is not assignable to parameter of type 'string'.",
         ): 3,
