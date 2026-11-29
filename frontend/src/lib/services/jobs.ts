@@ -26,19 +26,26 @@ export interface JobStatus {
 	} | null;
 }
 
-export type JobEventHandler = (job: JobStatus) => void;
+/** A polling payload only needs a status; transcription jobs add their own fields. */
+export interface PollableJob {
+	status: "queued" | "processing" | "running" | "completed" | "failed" | "cancelled" | string;
+}
 
-export interface PollerOptions {
-	/** Milliseconds between polls while active; grows slowly when hidden. */
+export type JobEventHandler<T extends PollableJob = JobStatus> = (job: T) => void;
+
+export interface PollerOptions<T extends PollableJob = JobStatus> {
+	/** Endpoint polled for the job; defaults to the transcription job route. */
+	path?: string;
+	/** Milliseconds between polls while active; backs off when hidden or after failed polls. */
 	intervalMs?: number;
-	/** Hard cap for the backoff interval when the tab is hidden. */
+	/** Hard cap for the backoff interval (hidden tab, failed polls). */
 	maxIntervalMs?: number;
-	onUpdate: JobEventHandler;
+	onUpdate: JobEventHandler<T>;
 	onError?: (err: unknown) => void;
 }
 
 /**
- * Polls a background transcription job until it reaches a terminal state.
+ * Polls a background job until it reaches a terminal state.
  *
  * Design notes (docs/design/background-jobs.md): short polling requests
  * survive every proxy idle timeout and page reloads, unlike long-lived
@@ -47,15 +54,19 @@ export interface PollerOptions {
  * returning to the tab triggers an immediate poll so the user sees the
  * result the moment they come back.
  */
-export class JobPoller {
+export class JobPoller<T extends PollableJob = JobStatus> {
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private cancelled = false;
+	private inFlight = false;
+	private failures = 0;
+	private readonly path: string;
 	private readonly intervalMs: number;
 	private readonly maxIntervalMs: number;
-	private readonly onUpdate: JobEventHandler;
+	private readonly onUpdate: JobEventHandler<T>;
 	private readonly onError?: (err: unknown) => void;
 
-	constructor(private readonly jobId: string, opts: PollerOptions) {
+	constructor(private readonly jobId: string, opts: PollerOptions<T>) {
+		this.path = opts.path ?? `/api/jobs/${this.jobId}`;
 		this.intervalMs = opts.intervalMs ?? 2500;
 		this.maxIntervalMs = opts.maxIntervalMs ?? 15000;
 		this.onUpdate = opts.onUpdate;
@@ -84,32 +95,57 @@ export class JobPoller {
 		}
 	};
 
+	/**
+	 * Current poll interval: backs off in a hidden tab and after failed polls
+	 * (network drop, server restart); a successful poll resets it.
+	 */
 	private currentInterval(): number {
-		return document.visibilityState === "hidden"
-			? Math.min(this.intervalMs * 3, this.maxIntervalMs)
-			: this.intervalMs;
+		const hidden = document.visibilityState === "hidden";
+		const factor = 3 ** Math.max(this.failures, hidden ? 1 : 0);
+		return Math.min(this.intervalMs * factor, this.maxIntervalMs);
 	}
 
 	private async poll(): Promise<void> {
-		if (this.cancelled) return;
-		let job: JobStatus | null = null;
+		// visibilitychange while a request is in flight must not stack a second
+		// one: two parallel 401s would race the token refresh.
+		if (this.cancelled || this.inFlight) return;
+		this.inFlight = true;
+		let job: T | null = null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			job = await fetchApi<JobStatus>("GET", `/api/jobs/${this.jobId}`);
+			// A request that never settles would otherwise stall the loop forever.
+			job = await Promise.race([
+				fetchApi<T>("GET", this.path),
+				new Promise<null>((resolve) => {
+					timer = setTimeout(() => resolve(null), REQUEST_TIMEOUT_MS);
+				}),
+			]);
 		} catch (err) {
+			this.failures += 1;
 			this.onError?.(err);
+		} finally {
+			clearTimeout(timer);
+			this.inFlight = false;
 		}
 		if (this.cancelled) return;
 		if (job) {
+			this.failures = 0;
 			this.onUpdate(job);
 			if (isTerminal(job)) return;
+		} else if (!this.cancelled) {
+			// Timed out: count it like a failed poll and keep going with backoff.
+			this.failures += 1;
 		}
 		this.timer = setTimeout(() => void this.poll(), this.currentInterval());
 	}
 }
 
-export function isTerminal(job: JobStatus): boolean {
+export function isTerminal(job: PollableJob): boolean {
 	return job.status === "completed" || job.status === "failed" || job.status === "cancelled";
 }
+
+/** A single poll request longer than this counts as a failed poll (backoff), it must not stall the loop. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 export const STAGE_LABELS: Record<string, string> = {
 	upload: "Загрузка файла",

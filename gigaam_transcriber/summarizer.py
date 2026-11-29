@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -440,12 +441,17 @@ def _hierarchical_reduce(
     llm_client: LLMClient,
     max_depth: int = 2,
     model: Optional[str] = None,
+    on_call: Callable[[], None] | None = None,
 ) -> str:
     """Reduce chunk summaries with budget-aware hierarchical splitting.
 
     If combined summaries fit within the model's context budget, does a single
     reduce call. Otherwise splits summaries into sub-groups, reduces each
     sub-group, then reduces the intermediate results (up to max_depth=2).
+
+    ``on_call`` is invoked before every LLM call (progress reporting and the
+    cancellation check for background jobs); it runs in the caller's thread
+    and may raise to abort.
     """
     effective_model = model or llm_client.config.model
     combined = "\n\n---\n\n".join(chunk_summaries)
@@ -457,6 +463,8 @@ def _hierarchical_reduce(
             len(chunk_summaries),
             budget["used_text"],
         )
+        if on_call:
+            on_call()
         return llm_client.call(reduce_prompt, combined, model_override=model)
 
     if max_depth <= 0:
@@ -486,10 +494,23 @@ def _hierarchical_reduce(
     for i in range(0, len(chunk_summaries), summaries_per_group):
         group = chunk_summaries[i : i + summaries_per_group]
         group_combined = "\n\n---\n\n".join(group)
-        sub_result = llm_client.call(reduce_prompt, group_combined, model_override=model)
-        sub_results.append(sub_result)
+        if on_call:
+            on_call()
+        sub_results.append(
+            llm_client.call(reduce_prompt, group_combined, model_override=model)
+        )
 
-    return _hierarchical_reduce(sub_results, reduce_prompt, llm_client, max_depth - 1, model=model)
+    return _hierarchical_reduce(
+        sub_results, reduce_prompt, llm_client, max_depth - 1, model=model, on_call=on_call
+    )
+
+
+# Progress hook for background jobs: ``(stage, done, total)`` where stage is
+# "map" (chunks summarized so far) or "reduce" (merge calls so far). Called
+# from the worker thread BEFORE each LLM call — never after the last one, so a
+# cancel landing during the final call does not throw away the finished result;
+# raising inside it aborts the chain.
+ProgressCallback = Callable[[str, int, int], None]
 
 
 def _generate_summary_compute(
@@ -497,6 +518,7 @@ def _generate_summary_compute(
     system_prompt: str,
     llm_client: LLMClient,
     model: str | None = None,
+    progress: ProgressCallback | None = None,
 ) -> str:
     """Synchronous summary compute: blocking LLM calls + retry sleeps.
 
@@ -509,6 +531,8 @@ def _generate_summary_compute(
     )
 
     if len(chunks) == 1:
+        if progress:
+            progress("map", 0, 1)
         return llm_client.call(system_prompt, chunks[0], model_override=model)
 
     # Map-reduce для длинных транскрипций
@@ -517,6 +541,8 @@ def _generate_summary_compute(
     chunk_summaries: list[str] = []
     for i, chunk in enumerate(chunks):
         logger.debug("Summarizing chunk %d/%d", i + 1, len(chunks))
+        if progress:
+            progress("map", i, len(chunks))
         chunk_prompt = (
             f"{system_prompt}\n\n"
             f"⚠️ Это часть {i + 1} из {len(chunks)} полной транскрипции. "
@@ -531,7 +557,41 @@ def _generate_summary_compute(
         "убрав дубли и сохранив структуру.\n\n"
         f"Используй формат:\n{system_prompt}"
     )
-    return _hierarchical_reduce(chunk_summaries, reduce_prompt, llm_client, model=model)
+    reduce_done = 0
+    if progress:
+        progress("reduce", reduce_done, 1)
+
+    def on_reduce_call() -> None:
+        nonlocal reduce_done
+        reduce_done += 1
+        if progress:
+            progress("reduce", reduce_done, reduce_done)
+
+    return _hierarchical_reduce(
+        chunk_summaries, reduce_prompt, llm_client, model=model, on_call=on_reduce_call
+    )
+
+
+async def resolve_summary_prompt(
+    template_key: str,
+    db: Optional["AsyncSession"] = None,
+    user_id: str | None = None,
+) -> str:
+    """Resolve a template key to its system prompt (custom templates via ORM).
+
+    Raises ``ValueError`` for an unknown key. Kept separate from the blocking
+    compute so request handlers can fail fast before starting a background job.
+    """
+    if db and user_id:
+        all_templates = await TemplateManager.get_all_templates(db, user_id, SUMMARY_TEMPLATES)
+    else:
+        all_templates = SUMMARY_TEMPLATES
+    template = all_templates.get(template_key)
+    if not template:
+        raise ValueError(
+            f"Неизвестный шаблон: {template_key}. Доступные: {list(all_templates.keys())}"
+        )
+    return template["system_prompt"]
 
 
 async def generate_summary(
@@ -541,6 +601,7 @@ async def generate_summary(
     db: Optional["AsyncSession"] = None,
     user_id: Optional[str] = None,
     model: Optional[str] = None,
+    progress: ProgressCallback | None = None,
 ) -> str:
     """
     Сгенерировать саммари транскрипции.
@@ -556,24 +617,19 @@ async def generate_summary(
         db: AsyncSession для доступа к БД шаблонов
         user_id: ID пользователя для загрузки кастомных шаблонов
         model: Per-request model override (thread-safe)
+        progress: Optional hook called from the worker thread after every
+            LLM call as ``progress(stage, done, total)``
 
     Returns:
         Markdown-строка с саммари
     """
-    if db and user_id:
-        all_templates = await TemplateManager.get_all_templates(db, user_id, SUMMARY_TEMPLATES)
-    else:
-        all_templates = SUMMARY_TEMPLATES
-    template = all_templates.get(template_key)
-    if not template:
-        raise ValueError(
-            f"Неизвестный шаблон: {template_key}. Доступные: {list(all_templates.keys())}"
-        )
+    system_prompt = await resolve_summary_prompt(template_key, db, user_id)
 
     return await asyncio.to_thread(
         _generate_summary_compute,
         transcription_text,
-        template["system_prompt"],
+        system_prompt,
         llm_client,
         model,
+        progress,
     )

@@ -5,24 +5,26 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gigaam_transcriber import summary_jobs
 from gigaam_transcriber.auth import get_current_user
-from gigaam_transcriber.database import get_db
-from gigaam_transcriber.mindmap import generate_mindmap_markdown
 from gigaam_transcriber.chat import chat_with_transcript
+from gigaam_transcriber.database import get_db
 from gigaam_transcriber.insights import (
     extract_action_items,
     generate_suggested_steps,
 )
+from gigaam_transcriber.limits import check_limit
+from gigaam_transcriber.mindmap import generate_mindmap_markdown
+from gigaam_transcriber.models import User
+from gigaam_transcriber.rate_limit import user_rate_limit
 from gigaam_transcriber.summarizer import (
     LLMClient,
     generate_summary,
     get_available_models,
+    resolve_summary_prompt,
 )
-from gigaam_transcriber.limits import check_limit
-from gigaam_transcriber.models import User
-from gigaam_transcriber.rate_limit import user_rate_limit
+from gigaam_transcriber.summarizer import _generate_summary_compute as compute_summary
 from gigaam_transcriber.usage import track_usage
-
 from routers._helpers import api_error, logger
 from routers.correlation import get_correlation_id
 
@@ -40,6 +42,21 @@ class SummaryRequest(BaseModel):
     text: str
     model: str | None = None
     template_key: str = "general"
+
+
+class SummaryJobStatus(BaseModel):
+    id: str
+    status: str
+    cancel_requested: bool = False
+    stage: str
+    progress: float
+    chunks_done: int
+    chunks_total: int
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    result: dict | None = None
+    error: dict | None = None
 
 
 class MindmapRequest(BaseModel):
@@ -106,6 +123,67 @@ async def post_summary(
     except Exception as exc:
         logger.exception("Summary generation failed (correlation_id=%s)", get_correlation_id())
         raise api_error(500, "internal_error", "Internal server error") from exc
+
+
+@router.post("/summary/jobs", status_code=202, response_model=SummaryJobStatus)
+async def post_summary_job(
+    body: SummaryRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Start summary generation in the background and return at once.
+
+    Same input as ``POST /api/summary``; the result is fetched by polling
+    ``GET /api/summary/jobs/{job_id}``. Nothing is stored beyond the job's
+    own lifetime (``SUMMARY_JOB_TTL_S``), and nothing is written to the
+    saved transcriptions.
+    """
+    _ensure_llm()
+    if not body.text.strip():
+        raise HTTPException(status_code=400, detail="Text is empty")
+    await check_limit(db, user.id, "llm_call")
+
+    try:
+        system_prompt = await resolve_summary_prompt(body.template_key, db, user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        job = summary_jobs.create_summary_job(
+            user.id,
+            body.text,
+            system_prompt,
+            model=body.model,
+            llm_client=llm_client,
+            compute=compute_summary,
+        )
+    except summary_jobs.SummaryJobLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    return summary_jobs.job_payload(job)
+
+
+def _load_summary_job(job_id: str, user: User) -> summary_jobs.SummaryJob:
+    job = summary_jobs.get_job(job_id, user.id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Summary job not found")
+    return job
+
+
+@router.get("/summary/jobs/{job_id}", response_model=SummaryJobStatus)
+async def get_summary_job(
+    job_id: str,
+    user: User = Depends(get_current_user),
+) -> dict:
+    return summary_jobs.job_payload(_load_summary_job(job_id, user))
+
+
+@router.delete("/summary/jobs/{job_id}", response_model=SummaryJobStatus)
+async def cancel_summary_job(
+    job_id: str,
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Cancel between LLM calls; the in-flight call is allowed to finish."""
+    return summary_jobs.request_cancel(_load_summary_job(job_id, user))
 
 
 @router.post("/mindmap")
