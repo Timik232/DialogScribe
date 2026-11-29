@@ -46,19 +46,27 @@ pipeline {
                             ;;
                         *)
                             git clone --no-tags "$GIT_URL" .
-                            git checkout --detach "$GIT_REF"
+                            case "$GIT_REF" in
+                                master) git checkout --detach origin/master ;;
+                                *) git checkout --detach "$GIT_REF" ;;
+                            esac
                             ;;
                     esac
                     mkdir -p .ci-artifacts
                     chmod 0777 .ci-artifacts
                     echo "$GIT_REF" > .ci-artifacts/verified-commit.txt
+                    # Images are built from the layer cache by default. A change to the
+                    # dependency manifests or the Dockerfiles only adds --pull (fresh base
+                    # image): the affected layers rebuild anyway, cache keys follow file
+                    # content. --no-cache is reserved for FORCE_NO_CACHE=true - a manual
+                    # switch and the monthly dialogscribe-ci-nocache verification job.
                     NOCACHE_FLAG=""
                     if [ "${FORCE_NO_CACHE:-}" = "true" ]; then
                         NOCACHE_FLAG="--pull --no-cache"
                     elif ! git rev-parse --verify -q origin/master >/dev/null 2>&1; then
                         NOCACHE_FLAG="--pull --no-cache"
                     elif git diff --name-only origin/master...HEAD | grep -qE '^(requirements[^/]*[.]txt|ci/Dockerfile[.]python|Dockerfile|frontend/package(-lock)?[.]json)$'; then
-                        NOCACHE_FLAG="--pull --no-cache"
+                        NOCACHE_FLAG="--pull"
                     fi
                     echo "$NOCACHE_FLAG" > .ci-artifacts/nocache-flag
                     echo "image build flags: ${NOCACHE_FLAG:---cached}"
