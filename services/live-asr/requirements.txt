@@ -1,0 +1,8 @@
+# Live ASR sidecar runtime (CPU image). Frozen runtime, see docs/design/live-streaming.md.
+# Install with: pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+gigaam @ git+https://github.com/salute-developers/GigaAM.git@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d
+torch==2.12.0+cpu
+numpy>=1.24
+fastapi>=0.141.1,<0.142
+uvicorn[standard]>=0.30.0
+websockets>=14

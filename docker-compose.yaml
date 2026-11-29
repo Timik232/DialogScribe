@@ -64,6 +64,13 @@ services:
       - SMTP_FROM=${SMTP_FROM:-}
       - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
+      # Live streaming opt-in (plan task 6). window = legacy v1 path only, the
+      # sidecar is never contacted and v2 is never advertised. stream = advertise
+      # pcm_stream_v2; set LIVE_ASR_CANARY_USER_ID to limit it to one user until
+      # the real-traffic go. Not secrets: plain host/.env variables.
+      - LIVE_ASR_MODE=${LIVE_ASR_MODE:-window}
+      - LIVE_ASR_ENDPOINT=${LIVE_ASR_ENDPOINT:-ws://live-asr:8080}
+      - LIVE_ASR_CANARY_USER_ID=${LIVE_ASR_CANARY_USER_ID:-}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health'); print('healthy')"]
       interval: 30s
@@ -85,6 +92,56 @@ services:
             - driver: nvidia
               device_ids: ["all"]
               capabilities: [gpu]
+    networks:
+      # default keeps the ingress-guard -> web resolution working;
+      # live-asr-net is the internal-only network shared with the sidecar.
+      - default
+      - live-asr-net
+
+  # Opt-in live ASR sidecar (plan task 6). Inactive unless the "live-asr"
+  # profile is selected, so the default `docker compose up` never creates it
+  # and the web service runs exactly as before. Every variable deliberately
+  # uses `:-` with a self-describing sentinel: `${VAR:?}` is interpolated
+  # eagerly and breaks `docker compose config`/`ps` even while the profile is
+  # inactive, whereas the sentinels fail closed only when the profile is
+  # actually started without the variable set.
+  live-asr:
+    # Jenkins-built digest only (services/live-asr/Dockerfile.gpu); never a tag.
+    image: ${LIVE_ASR_IMAGE:-}
+    profiles: ["live-asr"]
+    restart: unless-stopped
+    user: "10001:10003"
+    environment:
+      - LIVE_ASR_DEVICE=cuda
+    volumes:
+      # Read-only model cache (HF_HUB_OFFLINE=1 in the image); never auto-created.
+      - type: bind
+        source: ${LIVE_ASR_CACHE_DIR:-/opt/dialogscribe/LIVE_ASR_CACHE_DIR-is-not-set}
+        target: /models/gigaam
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ['CMD', 'python', '-c', 'import sys,urllib.request; o=urllib.request.build_opener(urllib.request.ProxyHandler({})); sys.exit(0 if o.open("http://127.0.0.1:8080/healthz", timeout=2).status == 200 else 1)']
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 600s
+    deploy:
+      resources:
+        # Planning defaults, unverified on Arch: CPU/RAM headroom is measured
+        # before the canary and tightened through the same reviewed PR.
+        limits:
+          cpus: "${LIVE_ASR_CPUS:-4.0}"
+          memory: ${LIVE_ASR_MEMORY:-8g}
+        reservations:
+          devices:
+            # Exactly one reviewed GPU UUID; unset/empty fails container start.
+            - driver: nvidia
+              device_ids: ["${LIVE_ASR_GPU_UUID:-LIVE_ASR_GPU_UUID-is-not-set}"]
+              capabilities: [gpu]
+    networks:
+      - live-asr-net
 
   ingress-guard:
     image: nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
@@ -101,6 +158,10 @@ services:
 networks:
   secrets-net:
     external: true
+  # Internal-only (no gateway/egress): shared solely by dialogscribe-web and
+  # the live-asr sidecar, which publishes no host port.
+  live-asr-net:
+    internal: true
 
 volumes:
   hf-cache:

@@ -162,6 +162,18 @@ pipeline {
         stage('Frontend baseline check and build') {
             steps {
                 sh '''
+                    # Unit tests (node:test) import .ts sources directly: needs a Node with type stripping
+                    # and glob support (>= 22.18). node:20 cannot run them; no node_modules required.
+                    rc=0
+                    docker run --rm \
+                        --user "$(id -u):$(id -g)" \
+                        -e HOME=/tmp \
+                        -v "$HOST_WORKSPACE/frontend:/app" -w /app \
+                        node:24-slim \
+                        node --test 'src/lib/**/*.test.ts' \
+                        > .ci-artifacts/frontend-node-test.log 2>&1 || rc=$?
+                    cat .ci-artifacts/frontend-node-test.log
+                    test "$rc" -eq 0
                     docker run --rm \
                         --user "$(id -u):$(id -g)" \
                         -e HOME=/tmp \
