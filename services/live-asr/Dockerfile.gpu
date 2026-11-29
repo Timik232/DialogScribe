@@ -1,0 +1,46 @@
+# Live ASR sidecar, GPU (CUDA) image for Arch. Build context = repository root.
+# STAGING ONLY: build it exclusively through the Jenkins image-builder (never
+# locally, never `docker push`); see README.md, "GPU variant". Unverified until
+# Jenkins builds it and the digest is pinned through a reviewed PR.
+#
+# Weights are never fetched at runtime: mount the gigaam cache read-only at
+# /models/gigaam (v4_rnnt.ckpt + v4_rnnt_{raw,e2e}_tokenizer.model).
+#
+# Same application code, non-root user and HEALTHCHECK as the CPU Dockerfile;
+# only the torch wheels (cu126 instead of cpu) and LIVE_ASR_DEVICE differ.
+# cu126 is the CUDA build that exists for the pinned torch line on the PyTorch
+# index (torch 2.12.0 cp312: cu126 + cu130; there is no cu124/cu128/cu129
+# wheel) and needs an NVIDIA driver >= 560 on the host.
+FROM python:3.12-slim AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git build-essential \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY services/live-asr/requirements.txt .
+# Keep one pinned torch line in requirements.txt; swap only the CPU build tag
+# for the CUDA one and fail the build if the pin ever changes shape.
+RUN sed 's/^torch==2\.12\.0+cpu$/torch==2.12.0+cu126/' requirements.txt > requirements.gpu.txt \
+    && grep -qx 'torch==2.12.0+cu126' requirements.gpu.txt \
+    && ! grep -q '^torch==.*+cpu' requirements.gpu.txt
+RUN pip install --no-cache-dir --prefix=/install \
+    --extra-index-url https://download.pytorch.org/whl/cu126 -r requirements.gpu.txt
+
+FROM python:3.12-slim
+RUN useradd --uid 10001 --create-home sidecar
+COPY --from=build /install /usr/local
+COPY services/live-asr/live_asr /opt/live-asr/live_asr
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/opt/live-asr \
+    LIVE_ASR_CACHE_DIR=/models/gigaam \
+    LIVE_ASR_DEVICE=cuda \
+    LIVE_ASR_TORCH_THREADS=2 \
+    HF_HUB_OFFLINE=1 \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2
+USER sidecar
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=600s --retries=3 \
+    CMD python -c "import sys,urllib.request; o=urllib.request.build_opener(urllib.request.ProxyHandler({})); sys.exit(0 if o.open('http://127.0.0.1:8080/healthz', timeout=2).status == 200 else 1)"
+CMD ["python", "-m", "live_asr.asgi"]
