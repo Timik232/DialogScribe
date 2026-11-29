@@ -6,21 +6,23 @@
 
 	let { markdown = '', theme = 'light' }: { markdown: string; theme?: 'light' | 'dark' } = $props();
 
+	// markmap-lib/markmap-view are plain class instances: keep them raw so Svelte does not
+	// wrap them in a state proxy (method calls and private fields must hit the real object).
 	let svgEl: SVGSVGElement | undefined = $state();
-	let mm: Markmap | null = $state(null);
-	let transformer = $state(new Transformer());
+	let mm: Markmap | null = $state.raw(null);
+	let transformer = $state.raw(new Transformer());
 
 	// ── Markmap rendering ──
 
-	function buildMarkmapOptions() {
-		return {
-			color: theme === 'dark'
-				? (() => {
-						const palette = ['#4FC3F7', '#81C784', '#FFB74D', '#E57373', '#BA68C8', '#4DD0E1'];
-						return (node: any) => palette[node.state?.depth % palette.length] ?? '#4FC3F7';
-					})()
-				: undefined,
-		};
+	function buildMarkmapOptions(): { color?: (node: any) => string } {
+		if (theme === 'dark') {
+			const palette = ['#4FC3F7', '#81C784', '#FFB74D', '#E57373', '#BA68C8', '#4DD0E1'];
+			return { color: (node: any) => palette[node.state?.depth % palette.length] ?? '#4FC3F7' };
+		}
+		// Light theme: keep markmap's defaults. `color` must be a function — passing
+		// `color: undefined` replaces the default and the layout throws "color is not a
+		// function", leaving every node at 0x0 (nothing on screen, PNG export has no labels).
+		return {};
 	}
 
 	// markmap-view renders node.content via innerHTML, so every node text must
@@ -32,12 +34,17 @@
 		for (const child of node.children ?? []) sanitizeTree(child);
 	}
 
-	function renderData() {
+	// markmap-view 0.18: setData() is async and lays out in a later animation frame, so the
+	// fit has to wait for it — calling fit() right after setData() measures an empty layout
+	// (every node at 0x0, and the PNG/SVG export has no labels to copy).
+	async function renderData() {
 		if (!mm || !markdown) return;
+		const current = mm;
 		const { root } = transformer.transform(markdown);
 		sanitizeTree(root as MarkmapNode);
-		mm.setData(root);
-		mm.fit();
+		await current.setData(root);
+		// the component was destroyed (or re-created) while markmap was laying out
+		if (mm === current) await current.fit();
 	}
 
 	onMount(() => {
@@ -54,16 +61,15 @@
 	$effect(() => {
 		// Track markdown changes
 		markdown;
-		if (mm) renderData();
+		if (mm) void renderData();
 	});
 
 	$effect(() => {
-		// Track theme changes
+		// Track theme changes: re-render from the markdown (Markmap has no getData()).
 		theme;
 		if (mm) {
 			mm.setOptions(buildMarkmapOptions());
-			mm.setData(mm.getData());
-			mm.fit();
+			void renderData();
 		}
 	});
 
@@ -220,7 +226,11 @@
 
 	function exportPNG() {
 		const portable = buildPortableSvg();
-		if (!portable) return;
+		if (!portable) {
+			// Happens when the map has no laid-out labels (empty markdown, layout not run yet).
+			console.error('[MindmapViewer] PNG export: nothing to export, the mind map has no laid-out labels');
+			return;
+		}
 
 		const { svgString, width, height } = portable;
 		const url = URL.createObjectURL(new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' }));
