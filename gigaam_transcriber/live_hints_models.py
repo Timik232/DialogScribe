@@ -10,7 +10,7 @@ Pydantic-модели для WebSocket-сообщений и REST-полезно
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ─── Клиент → Сервер ───────────────────────────────────────────
@@ -47,6 +47,14 @@ class SessionConfigMessage(BaseModel):
     template_key: str
     context_text: str = ""
     hints_enabled: bool = True
+    # Live v2 (pcm_stream_v2) opt-in; absent for legacy clients.
+    audio_protocol: Literal["pcm_stream_v2"] | None = None
+    # Configured input set for v2 (1=mic, 2=tab); defaults to both.
+    sources: list[int] | None = None
+
+    @property
+    def source_tags(self) -> list[int]:
+        return list(self.sources) if self.sources else [1, 2]
 
 
 # ─── Клиент → Сервер (Live Advisor) ─────────────────────────────
@@ -151,6 +159,67 @@ class FeedbackAckMessage(BaseModel):
     type: Literal["feedback_ack"] = "feedback_ack"
     hint_id: str
     status: Literal["recorded", "not_found"] = "recorded"
+
+
+# ─── Live v2 (pcm_stream_v2) ─────────────────────────────────────
+
+
+class SourceWord(BaseModel):
+    """One streaming word; ``n`` is per-source monotonic for the whole session and
+    ``start``/``end`` are seconds since the v2 session started."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    n: int
+    text: str
+    start: float
+    end: float
+
+
+class PreviewMessage(BaseModel):
+    """Not-yet-committed words; never persisted and never shown to the LLM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["preview"] = "preview"
+    source: int
+    epoch: int
+    words: list[SourceWord]
+
+
+class StreamTranscriptMessage(TranscriptMessage):
+    """v2 transcript: the client drops preview words with ``n <= covered_word_n``."""
+
+    source: int
+    covered_word_n: int
+    start: float
+    end: float
+
+
+class StreamAckMessage(StatusMessage):
+    """Positive v2 acknowledgement sent in place of the plain config reply."""
+
+    status: Literal["ready"] = "ready"
+    audio_protocols: list[str] = Field(default_factory=lambda: ["pcm_stream_v2"])
+    protocol: Literal[2] = 2
+    audio_protocol: Literal["pcm_stream_v2"] = "pcm_stream_v2"
+    packet_ms: int = 100
+    max_packet_samples: int = 1600
+
+
+class ControlAckMessage(BaseModel):
+    """``paused``/``stopped``/``resumed``: sent after the barrier fully drained."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["paused", "stopped", "resumed"]
+    epoch: int
+
+
+class StreamErrorMessage(ErrorMessage):
+    """Terminal v2 error: already committed text stays valid, the rest is lost."""
+
+    incomplete: bool = True
 
 
 # ─── REST API ───────────────────────────────────────────────────

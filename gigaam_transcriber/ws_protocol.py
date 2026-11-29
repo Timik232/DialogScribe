@@ -385,11 +385,12 @@ class OutboundChannel:
         await self._queue.put({**obj, "seq": self._seq})
         return True
 
-    async def close_terminal(self, obj: dict) -> None:
+    async def close_terminal(self, obj: dict, *, code: int = 1000) -> None:
         """Enqueue the terminal event, flush it, then close the socket.
 
         The terminal message is guaranteed to be the LAST message sent on the
-        connection. Idempotent: a no-op when the sender already stopped.
+        connection. ``code`` is the WebSocket close code (1000 by default).
+        Idempotent: a no-op when the sender already stopped.
         """
         if self._task is not None and not self._task.done():
             self._seq += 1
@@ -400,7 +401,7 @@ class OutboundChannel:
             except Exception:
                 logger.debug("sender task raised during terminal flush", exc_info=True)
             self._task = None
-            await close_ws(self._ws, 1000)
+            await close_ws(self._ws, code)
         else:
             self._task = None
 
@@ -551,12 +552,26 @@ class StreamSession:
     where binary frames are ``[source_tag: 1 byte (1=mic, 2=tab)][webm bytes]``.
     Raises :class:`WebSocketDisconnect` when the client goes away and
     :class:`WsProtocolError` (socket already closed) on violations.
+
+    ``validate_source`` (default ``True``) closes with 4400 on an unknown
+    source tag and 4413 on frame/cumulative size violations. A
+    ``pcm_stream_v2`` session sets it to ``False``: it reports a bad tag
+    itself, receives ``("audio", None, payload[1:])`` for an unknown tag,
+    and enforces its own (much smaller) packet bound so that an oversized
+    frame ends the session with an ``incomplete`` error frame instead of a
+    bare transport close. The cumulative cap still applies: a v2 session
+    reads it from :attr:`limits` and enforces it with its own ``overflow``.
     """
 
     def __init__(self, ws: WebSocket, *, limits: WsLimits | None = None) -> None:
         self._ws = ws
         self._limits = limits or WsLimits.from_env()
         self.audio_bytes = 0
+        self.validate_source = True
+
+    @property
+    def limits(self) -> WsLimits:
+        return self._limits
 
     async def receive(self) -> tuple[str, Any]:
         msg = await self._ws.receive()
@@ -579,14 +594,14 @@ class StreamSession:
             return ("text", data)
 
         payload = msg.get("bytes") or b""
-        if len(payload) < 1:
-            await close_ws(self._ws, CLOSE_BAD_PROTOCOL, "empty binary frame")
-            raise WsProtocolError(CLOSE_BAD_PROTOCOL, "empty binary frame")
-        source = SOURCE_TAGS.get(payload[0])
-        if source is None:
-            await close_ws(self._ws, CLOSE_BAD_PROTOCOL, "unknown audio source tag")
-            raise WsProtocolError(CLOSE_BAD_PROTOCOL, "unknown audio source tag")
+        source = SOURCE_TAGS.get(payload[0]) if payload else None
+        if source is None and self.validate_source:
+            reason = "empty binary frame" if not payload else "unknown audio source tag"
+            await close_ws(self._ws, CLOSE_BAD_PROTOCOL, reason)
+            raise WsProtocolError(CLOSE_BAD_PROTOCOL, reason)
         audio = payload[1:]
+        if not self.validate_source:
+            return ("audio", source, audio)
         if len(audio) > self._limits.max_frame_bytes:
             await close_ws(self._ws, CLOSE_TOO_LARGE, "audio frame exceeds per-frame limit")
             raise WsProtocolError(CLOSE_TOO_LARGE, "audio frame exceeds per-frame limit")

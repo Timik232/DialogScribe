@@ -18,6 +18,9 @@ from gigaam_transcriber.live_hints_models import (
     HintMessage,
     SessionConfigMessage,
     StatusMessage,
+    StreamAckMessage,
+    StreamErrorMessage,
+    StreamTranscriptMessage,
     TranscriptMessage,
 )
 from gigaam_transcriber.live_hints_service import (
@@ -26,11 +29,21 @@ from gigaam_transcriber.live_hints_service import (
     LiveHintsBounds,
     generate_hints,
 )
+from gigaam_transcriber.live_stream_client import (
+    AUDIO_PROTOCOL,
+    CLOSE_STREAM_UNAVAILABLE,
+    TEARDOWN_MESSAGE,
+    SidecarSettings,
+    reap,
+    sidecar_ready,
+)
+from gigaam_transcriber.live_stream_session import LiveStreamSession
 from gigaam_transcriber.llm_cascade import LLMCascade
 from gigaam_transcriber.meeting_brief_models import BriefUpdateMessage
 from gigaam_transcriber.models import UserSettings
 from gigaam_transcriber.summarizer import LLMClient, LLMClientConfig
 from gigaam_transcriber.ws_protocol import (
+    CLOSE_TOO_LARGE,
     WS_PROTOCOL_VERSION,
     OutboundChannel,
     StreamSession,
@@ -48,6 +61,11 @@ _DROP_LOG_INTERVAL = 5.0
 _TRANSCRIPT_WINDOW = 20
 _CASCADE_MIN_INTERVAL = 8.0
 _FALLBACK_HINT_INTERVAL = 15.0
+_VALID_SOURCE_TAGS = (1, 2)
+
+
+class _SessionEndedError(Exception):
+    """A terminal event was already delivered and the socket closed."""
 
 
 # ─── REST endpoints ────────────────────────────────────────────
@@ -101,9 +119,11 @@ class _LiveHintsSession:
     the receive loop so ordering with enqueued work is preserved.
     """
 
-    def __init__(self, ws: WebSocket, channel: OutboundChannel, provider_preference: str | None) -> None:
+    def __init__(self, ws: WebSocket, channel: OutboundChannel, provider_preference: str | None, user_id: str) -> None:
         self._ws = ws
         self._channel = channel
+        self._user_id = user_id
+        self._sidecar = SidecarSettings.from_env()
         self._bounds = LiveHintsBounds.from_env()
         self._adapter = AudioAdapter(provider_preference=provider_preference)
         self._llm = LLMClient(
@@ -119,6 +139,12 @@ class _LiveHintsSession:
         self._stats = _SessionStats()
         self._recv_queue: asyncio.Queue = asyncio.Queue(maxsize=self._bounds.recv_queue)
         self._process_queue: asyncio.Queue = asyncio.Queue(maxsize=self._bounds.process_queue)
+        # Live v2 (pcm_stream_v2): set once the opt-in is acknowledged.
+        self._stream: LiveStreamSession | None = None
+        self._frames: StreamSession | None = None
+        self._legacy_audio = False  # any v1 chunk queued: v2 can never be negotiated afterwards
+        self._ended = asyncio.Event()
+        self._hint_task: asyncio.Task | None = None
 
     # ── status/backpressure ────────────────────────────────────
 
@@ -452,20 +478,10 @@ class _LiveHintsSession:
         msg_type = raw.get("type", "")
 
         if msg_type == "session_config":
-            try:
-                cfg = SessionConfigMessage(**raw)
-                self._session_config = {
-                    "template_key": cfg.template_key,
-                    "context_text": cfg.context_text,
-                    "hints_enabled": cfg.hints_enabled,
-                }
-                await self._channel.send(
-                    StatusMessage(status="ready").model_dump()
-                )
-            except Exception as e:
-                await self._channel.send(
-                    ErrorMessage(code="invalid_config", message=str(e)).model_dump()
-                )
+            await self._configure_session(raw)
+
+        elif msg_type in ("pause", "stop", "resume") and self._stream is not None:
+            self._stream.submit(msg_type)
 
         elif msg_type == "brief_update":
             try:
@@ -507,26 +523,192 @@ class _LiveHintsSession:
                 ).model_dump()
             )
 
+    # ── Live v2 (pcm_stream_v2) negotiation and commit ─────────
+
+    async def _configure_session(self, raw: dict) -> None:
+        try:
+            cfg = SessionConfigMessage(**raw)
+            tags = self._source_tags(cfg)
+        except Exception as e:
+            await self._channel.send(
+                ErrorMessage(code="invalid_config", message=str(e)).model_dump()
+            )
+            return
+        self._session_config = {
+            "template_key": cfg.template_key,
+            "context_text": cfg.context_text,
+            "hints_enabled": cfg.hints_enabled,
+        }
+        eligible = self._sidecar.eligible(self._user_id)
+
+        if cfg.audio_protocol is None:
+            if self._stream is not None:
+                # A running stream never falls back to the window decoder.
+                await self._channel.send(
+                    ErrorMessage(
+                        code="invalid_config",
+                        message="audio_protocol cannot change within a session",
+                    ).model_dump()
+                )
+                return
+            reply = StatusMessage(status="ready").model_dump()
+            if eligible:
+                reply["audio_protocols"] = [AUDIO_PROTOCOL]
+            await self._channel.send(reply)
+            return
+
+        if self._legacy_audio:
+            # The window decoder already owns this socket; never mix v1 chunks with v2 commits.
+            await self._end_stream(
+                ErrorMessage(
+                    code="stream_unavailable",
+                    message="Live streaming is unavailable after legacy audio; reconnect to opt in",
+                ).model_dump(),
+                code=CLOSE_STREAM_UNAVAILABLE,
+            )
+            return
+
+        if self._stream is None and not (
+            eligible and await sidecar_ready(self._sidecar.endpoint)
+        ):
+            await self._end_stream(
+                ErrorMessage(
+                    code="stream_unavailable",
+                    message="Live streaming is unavailable; reconnect without audio_protocol",
+                ).model_dump(),
+                code=CLOSE_STREAM_UNAVAILABLE,
+            )
+            return
+
+        if self._stream is None:
+            stream = LiveStreamSession(
+                self._sidecar.endpoint,
+                tags,
+                emit=self._channel.emit,
+                send=self._channel.send,
+                on_commit=self._commit_stream_segment,
+                on_failure=self._stream_failed,
+                max_total_bytes=self._frames.limits.max_total_bytes if self._frames is not None else None,
+            )
+            try:
+                await stream.start()
+            except Exception as e:  # noqa: BLE001 - refused, timed out or any other fault: not available
+                logger.warning("live-asr stream could not be opened: %s: %s", type(e).__name__, e)
+                await self._end_stream(
+                    ErrorMessage(
+                        code="stream_unavailable",
+                        message="Live streaming is unavailable; reconnect without audio_protocol",
+                    ).model_dump(),
+                    code=CLOSE_STREAM_UNAVAILABLE,
+                )
+                return
+            self._stream = stream
+            if self._frames is not None:
+                self._frames.validate_source = False
+
+        await self._channel.send(StreamAckMessage().model_dump())
+
+    @staticmethod
+    def _source_tags(cfg: SessionConfigMessage) -> list[int]:
+        tags = cfg.source_tags
+        if not tags or len(set(tags)) != len(tags) or any(tag not in _VALID_SOURCE_TAGS for tag in tags):
+            raise ValueError("sources must be a non-empty unique subset of [1, 2]")
+        return tags
+
+    async def _end_stream(self, payload: dict, *, code: int) -> None:
+        """Deliver the terminal event, close, and stop the receive loop."""
+        self._ended.set()
+        await self._channel.close_terminal(payload, code=code)
+
+    async def _stream_failed(self, code: str, message: str) -> None:
+        await self._end_stream(
+            StreamErrorMessage(code=code, message=message).model_dump(),
+            code=CLOSE_TOO_LARGE,
+        )
+
+    async def _commit_stream_segment(
+        self, source: int, text: str, start: float, end: float, covered_word_n: int
+    ) -> None:
+        """Committed words only: this is the sole v2 path into transcript/hints/save."""
+        speaker = "user" if source == 1 else "opponent"
+        prefix = "[Вы]:" if speaker == "user" else "[Оппонент]:"
+        self._transcript_segments.append(f"{prefix} {text}")
+        await self._channel.send(
+            StreamTranscriptMessage(
+                text=text,
+                speaker=speaker,
+                timestamp=time.time(),
+                source=source,
+                covered_word_n=covered_word_n,
+                start=start,
+                end=end,
+            ).model_dump()
+        )
+        self._spawn_stream_hints(text)
+
+    def _spawn_stream_hints(self, text: str) -> None:
+        """Bounded fan-out: ASR never waits on the LLM; a busy cycle is skipped."""
+        if self._hint_task is not None and not self._hint_task.done():
+            return
+        self._hint_task = asyncio.create_task(self._run_stream_hints(text), name="lh-stream-hints")
+
+    async def _run_stream_hints(self, text: str) -> None:
+        try:
+            await self._maybe_generate_hints(time.time(), text)
+        except Exception:
+            logger.exception("live stream hint generation failed")
+
     # ── lifecycle ──────────────────────────────────────────────
+
+    async def _receive(self, stream: StreamSession):
+        """v1: plain receive. v2: also wake up when a terminal event ends the session."""
+        if self._stream is None:
+            return await stream.receive()
+        frame = asyncio.ensure_future(stream.receive())
+        ended = asyncio.ensure_future(self._ended.wait())
+        pending: asyncio.CancelledError | None = None
+        try:
+            await asyncio.wait({frame, ended}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError as exc:
+            pending = exc
+        finally:
+            # No gather() here: see live_stream_client.reap for why it would lose
+            # the host's cancellation on the way out.
+            for task in (frame, ended):
+                task.cancel(TEARDOWN_MESSAGE)
+            pending = await reap(frame, cancel=False, pending=pending)
+            pending = await reap(ended, cancel=False, pending=pending)
+        if pending is not None:
+            raise pending
+        if frame.done() and not frame.cancelled():
+            return frame.result()
+        raise _SessionEndedError
 
     async def run(self) -> None:
         dispatcher = asyncio.create_task(self._dispatch(), name="lh-dispatch")
         processor = asyncio.create_task(self._processor(), name="lh-process")
 
         stream = StreamSession(self._ws)
+        self._frames = stream
 
         try:
             while True:
-                kind, *rest = await stream.receive()
+                kind, *rest = await self._receive(stream)
 
                 if kind == "audio":
                     source, audio = rest
+                    if self._stream is not None:
+                        self._stream.accept(source, audio)
+                        continue
+                    self._legacy_audio = True
                     self._enqueue(("audio", source, audio))
                     continue
 
                 (raw,) = rest
                 await self._handle_control_message(raw)
 
+        except _SessionEndedError:
+            logger.info("Live-hints WebSocket ended with a terminal event")
         except WsProtocolError as e:
             logger.warning("Live-hints protocol violation: %s (%s)", e.reason, e.code)
         except WebSocketDisconnect:
@@ -547,23 +729,41 @@ class _LiveHintsSession:
                 logger.debug("failed to deliver terminal error event", exc_info=True)
                 await close_ws(self._ws, 1011)
         finally:
-            dispatcher.cancel()
-            processor.cancel()
-            await asyncio.gather(dispatcher, processor, return_exceptions=True)
-            for q in (self._recv_queue, self._process_queue):
-                while True:
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
+            # Teardown keeps the host task's own CancelledError (if any) and re-raises
+            # it at the very end, so cleanup is never cut short and anyio/Starlette can
+            # still recognise the cancellation as theirs. v1 semantics are unchanged.
+            interrupted: asyncio.CancelledError | None = None
+            dispatcher.cancel(TEARDOWN_MESSAGE)
+            processor.cancel(TEARDOWN_MESSAGE)
+            interrupted = await reap(dispatcher, cancel=False, pending=interrupted)
+            interrupted = await reap(processor, cancel=False, pending=interrupted)
             try:
-                await self._adapter.close()
-            except Exception:
-                logger.debug("audio adapter close failed", exc_info=True)
-            self._transcript_segments.clear()
-            self._source_tails.clear()
-            await self._channel.shutdown()
-            await close_ws(self._ws, 1000)
+                for q in (self._recv_queue, self._process_queue):
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                try:
+                    await self._adapter.close()
+                except Exception:
+                    logger.debug("audio adapter close failed", exc_info=True)
+                if self._hint_task is not None:
+                    hint_task, self._hint_task = self._hint_task, None
+                    interrupted = await reap(hint_task, pending=interrupted)
+                if self._stream is not None:
+                    # Disconnect frees both leases without a flush (client reports it).
+                    try:
+                        interrupted = await self._stream.aclose(interrupted)
+                    except Exception:
+                        logger.debug("live stream close failed", exc_info=True)
+                self._transcript_segments.clear()
+                self._source_tails.clear()
+                await self._channel.shutdown()
+                await close_ws(self._ws, 1000)
+            finally:
+                if interrupted is not None:
+                    raise interrupted
 
 
 @router.websocket("/ws")
@@ -579,5 +779,5 @@ async def live_hints_ws(ws: WebSocket):
 
     provider_preference = await _load_provider_preference(identity.user_id)
 
-    session = _LiveHintsSession(ws, channel, provider_preference)
+    session = _LiveHintsSession(ws, channel, provider_preference, identity.user_id)
     await session.run()
