@@ -149,6 +149,8 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `LLM_MODELS` | Список доступных моделей (через запятую) | `gpt-4.1,gpt-4o-mini` |
 | `LOCAL_LLM_MODELS` | Модели на собственном инференсе — пометка «(локальная)» в списке моделей UI (через запятую). Дефолт — стабильный алиас `timur_model`, а не имя конкретного бэкенда | `timur_model` |
 | `LLM_API_KEY` | Ключ API для LLM | — |
+| `MAX_CONCURRENT_SUMMARY_JOBS` | Сколько пересказов (фоновые задания `/api/summary/jobs`) считаются одновременно; остальные ждут в очереди | `2` |
+| `SUMMARY_JOB_TTL_S` | Сколько секунд завершённый пересказ доступен для опроса; хранится только в памяти процесса (в БД не пишется, при перезапуске пропадает) | `7200` |
 | `API_KEY` | Bearer-токен для API-авторизации | — |
 | `MAX_UPLOAD_SIZE_MB` | Макс. размер загрузки (МБ) | `2048` |
 | `DATABASE_URL` | URL базы данных. В development без переменной используется одноразовая SQLite `sqlite+aiosqlite:///./dialogscribe-dev.db` (в CWD); в production (`ENVIRONMENT=production`) переменная **обязательна** — старт упадёт без неё | `sqlite+aiosqlite:///./dialogscribe-dev.db` (только dev) |

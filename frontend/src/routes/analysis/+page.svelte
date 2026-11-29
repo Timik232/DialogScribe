@@ -1,6 +1,17 @@
 <script lang="ts">
 	import { transcriptionStore } from "$lib/stores/transcription";
 	import { fetchApi, fetchApiBlob } from "$lib/services/api";
+	import {
+		activeSummaryJobId,
+		cancelSummaryJob,
+		CANCELLED_MESSAGE,
+		createSummaryJob,
+		summaryJobLabel,
+		watchSummaryJob,
+		type SummaryJobStatus,
+		type SummaryJobWatch,
+	} from "$lib/services/summaryJobs";
+	import { onDestroy, onMount } from "svelte";
 	import SafeMarkdown from "$lib/components/SafeMarkdown.svelte";
 	import MindmapViewer from "$lib/components/MindmapViewer.svelte";
 
@@ -16,6 +27,10 @@
 
 	let summaryLoading = $state(false);
 	let summaryMarkdown = $state("");
+	// Background summary job (survives the proxy timeout and a page reload;
+	// nothing is saved until the user exports/copies the result).
+	let summaryJob = $state<SummaryJobStatus | null>(null);
+	let summaryWatch: SummaryJobWatch | null = null;
 
 	let mindmapLoading = $state(false);
 	let mindmapMarkdown = $state("");
@@ -90,28 +105,66 @@
 
 	// ── Actions ──
 
+	/** Poll the job to the end; resolves with the markdown, throws on failure. */
+	function followSummaryJob(jobId: string): Promise<string> {
+		const watch = watchSummaryJob(jobId, (job) => (summaryJob = job));
+		summaryWatch = watch;
+		return watch.promise;
+	}
+
+	async function startSummaryJob(): Promise<string> {
+		const job = await createSummaryJob({
+			text: $transcriptionStore!.text,
+			model: selectedModel || undefined,
+			template_key: selectedTemplate || undefined,
+		});
+		return await followSummaryJob(job.id);
+	}
+
+	async function cancelSummary() {
+		if (!summaryJob) return;
+		try {
+			await cancelSummaryJob(summaryJob.id);
+		} catch (e: any) {
+			errorMsg = e?.message ?? "Не удалось отменить пересказ";
+		}
+	}
+
 	async function generateSummary() {
 		if (!$transcriptionStore) return;
 		errorMsg = "";
 		summaryLoading = true;
 		summaryMarkdown = "";
+		summaryJob = null;
 
 		try {
-			const result = await fetchApi<{ summary_markdown: string }>("POST", "/api/summary", {
-				body: JSON.stringify({
-					text: $transcriptionStore.text,
-					model: selectedModel || undefined,
-					template_key: selectedTemplate || undefined,
-				}),
-				headers: { "Content-Type": "application/json" },
-			});
-			summaryMarkdown = result.summary_markdown ?? "";
+			summaryMarkdown = await startSummaryJob();
 		} catch (e: any) {
-			errorMsg = e?.message ?? "Ошибка генерации саммари";
+			if (e?.message !== CANCELLED_MESSAGE) errorMsg = e?.message ?? "Ошибка генерации саммари";
 		} finally {
 			summaryLoading = false;
+			summaryWatch = null;
 		}
 	}
+
+	// A job started before a reload keeps running on the server — re-attach.
+	onMount(() => {
+		const pending = activeSummaryJobId();
+		if (!pending) return;
+		summaryLoading = true;
+		followSummaryJob(pending)
+			.then((md) => (summaryMarkdown = md))
+			.catch((e: any) => {
+				if (e?.message !== CANCELLED_MESSAGE) errorMsg = e?.message ?? "Ошибка генерации саммари";
+			})
+			.finally(() => {
+				summaryLoading = false;
+				summaryWatch = null;
+			});
+	});
+
+	// Leaving the page stops the polling only; the job itself continues.
+	onDestroy(() => summaryWatch?.stop());
 
 	async function generateMindmap() {
 		if (!$transcriptionStore) return;
@@ -171,21 +224,14 @@
 		mindmapLoading = true;
 		insightsLoading = true;
 
-		// Summary
+		// Summary (background job — a 6 h recording takes 20+ minutes)
 		try {
-			const result = await fetchApi<{ summary_markdown: string }>("POST", "/api/summary", {
-				body: JSON.stringify({
-					text: $transcriptionStore.text,
-					model: selectedModel || undefined,
-					template_key: selectedTemplate || undefined,
-				}),
-				headers: { "Content-Type": "application/json" },
-			});
-			summaryMarkdown = result.summary_markdown ?? "";
+			summaryMarkdown = await startSummaryJob();
 		} catch (e: any) {
 			errorMsg = e?.message ?? "Ошибка генерации саммари";
 		} finally {
 			summaryLoading = false;
+			summaryWatch = null;
 		}
 
 		// Mindmap (skip if summary failed)
@@ -454,11 +500,14 @@
 				<button class="btn btn-primary" onclick={generateSummary} disabled={!canGenerate || summaryLoading}>
 					{#if summaryLoading}
 						<span class="btn-spinner"></span>
-						Генерация…
+						{summaryJobLabel(summaryJob)}
 					{:else}
 						Сгенерировать саммари
 					{/if}
 				</button>
+				{#if summaryLoading && summaryJob && summaryJob.status !== "cancelled"}
+					<button class="btn btn-secondary" onclick={cancelSummary} title="Остановить после текущего вызова LLM">Отменить</button>
+				{/if}
 				<button class="btn btn-primary" onclick={generateMindmap} disabled={!canGenerate || mindmapLoading}>
 					{#if mindmapLoading}
 						<span class="btn-spinner"></span>
