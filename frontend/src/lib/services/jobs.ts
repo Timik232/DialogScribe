@@ -111,12 +111,20 @@ export class JobPoller<T extends PollableJob = JobStatus> {
 		if (this.cancelled || this.inFlight) return;
 		this.inFlight = true;
 		let job: T | null = null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			job = await fetchApi<T>("GET", this.path);
+			// A request that never settles would otherwise stall the loop forever.
+			job = await Promise.race([
+				fetchApi<T>("GET", this.path),
+				new Promise<null>((resolve) => {
+					timer = setTimeout(() => resolve(null), REQUEST_TIMEOUT_MS);
+				}),
+			]);
 		} catch (err) {
 			this.failures += 1;
 			this.onError?.(err);
 		} finally {
+			clearTimeout(timer);
 			this.inFlight = false;
 		}
 		if (this.cancelled) return;
@@ -124,6 +132,9 @@ export class JobPoller<T extends PollableJob = JobStatus> {
 			this.failures = 0;
 			this.onUpdate(job);
 			if (isTerminal(job)) return;
+		} else if (!this.cancelled) {
+			// Timed out: count it like a failed poll and keep going with backoff.
+			this.failures += 1;
 		}
 		this.timer = setTimeout(() => void this.poll(), this.currentInterval());
 	}
@@ -132,6 +143,9 @@ export class JobPoller<T extends PollableJob = JobStatus> {
 export function isTerminal(job: PollableJob): boolean {
 	return job.status === "completed" || job.status === "failed" || job.status === "cancelled";
 }
+
+/** A single poll request longer than this counts as a failed poll (backoff), it must not stall the loop. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 export const STAGE_LABELS: Record<string, string> = {
 	upload: "Загрузка файла",

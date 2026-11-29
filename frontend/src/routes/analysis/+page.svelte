@@ -150,6 +150,7 @@
 		summaryCancelling = true;
 		try {
 			summaryJob = await cancelSummaryJob(summaryJob.id);
+			summaryCancelling = summaryJob.cancel_requested;
 		} catch (e: any) {
 			summaryCancelling = false;
 			errorMsg = e?.message ?? "Не удалось отменить пересказ";
@@ -1346,5 +1347,11 @@
 		.container-shifted {
 			margin-right: 0;
 		}
+	}
+
+	.summary-status {
+		margin: 0.25rem 0 0.5rem;
+		font-size: 0.9rem;
+		color: var(--color-muted);
 	}
 </style>

@@ -150,10 +150,10 @@ async def post_summary_job(
 
     try:
         job = summary_jobs.create_summary_job(
-        user.id,
-        body.text,
-        system_prompt,
-        model=body.model,
+            user.id,
+            body.text,
+            system_prompt,
+            model=body.model,
             llm_client=llm_client,
             compute=compute_summary,
         )
