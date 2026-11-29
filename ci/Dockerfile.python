@@ -16,8 +16,17 @@ WORKDIR /workspace
 # invalidated it on every commit, so each build re-resolved and re-downloaded the whole
 # dev set (about 4 of the job's 7.5 minutes). The sources are copied after it.
 COPY requirements.dev.txt pyproject.toml README.md ./
+# Package index used inside the image build. Defaults to the LAN devpi mirror so builds reuse its
+# wheel cache; the pipeline's PIP_INDEX_URL never reaches `docker build` without an explicit ARG.
+# Outside the LAN pass --build-arg PIP_INDEX_URL=https://pypi.org/simple
+# pip ignores a plain-HTTP index unless its host is trusted, hence the second ARG.
+ARG PIP_INDEX_URL=http://192.168.1.48:3141/root/pypi/+simple/
+ARG PIP_TRUSTED_HOST=192.168.1.48
 RUN python -m pip install --no-cache-dir --upgrade pip \
-    && python -m pip install --no-cache-dir -r requirements.dev.txt \
+        --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+    && python -m pip install --no-cache-dir \
+        --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+        -r requirements.dev.txt \
     && python -m pip check
 COPY gigaam_transcriber ./gigaam_transcriber
 
