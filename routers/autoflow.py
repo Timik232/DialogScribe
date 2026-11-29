@@ -3,12 +3,12 @@ import json
 import logging
 import os
 import uuid
-from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
 from gigaam_transcriber.autoflow import AutoflowStage, StageEvent, run_autoflow
+from gigaam_transcriber.clock import local_timestamp
 from gigaam_transcriber.database import async_session_factory
 from gigaam_transcriber.limits import check_limit
 from gigaam_transcriber.models import SavedTranscription
@@ -65,10 +65,9 @@ async def _persist_autoflow_result(
         return payload
 
     segments = [_seg_json(s) for s in tr.segments]
-    now = datetime.utcnow()
     mins = int(tr.duration or 0) // 60
     secs = int(tr.duration or 0) % 60
-    title = f"Autoflow {now.strftime('%d.%m.%Y %H:%M')} — {mins}m {secs}s"
+    title = f"Autoflow {local_timestamp()} — {mins}m {secs}s"
 
     analysis_parts: list[str] = []
     if getattr(result, "summary_text", None):

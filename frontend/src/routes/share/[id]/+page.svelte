@@ -54,10 +54,6 @@
 		return `${m}:${s.toString().padStart(2, '0')}`;
 	}
 
-	function formatDate(dateStr: string): string {
-		return formatDateTime(dateStr);
-	}
-
 	function formatSegTime(s: number): string {
 		const m = Math.floor(s / 60);
 		const sec = Math.floor(s % 60);
@@ -83,7 +79,7 @@
 			<div class="meta">
 				<span class="badge">{formatDuration(data.duration)}</span>
 				<span class="badge">{data.language}</span>
-				<span class="badge">{formatDate(data.created_at)}</span>
+				<span class="badge">{formatDateTime(data.created_at)}</span>
 			</div>
 
 			<div class="full-text">

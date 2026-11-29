@@ -14,9 +14,11 @@ const SERVER_DATETIME =
 /** Parse an API datetime as the UTC instant it denotes; null when absent or unparsable. */
 export function parseServerDate(value: string | null | undefined): Date | null {
 	if (!value) return null;
-	const m = SERVER_DATETIME.exec(value.trim());
-	const iso = m ? `${m[1]}.${(m[2] ?? '').slice(0, 3).padEnd(3, '0')}${m[3] ?? 'Z'}` : value;
-	const d = new Date(iso);
+	const trimmed = value.trim();
+	const m = SERVER_DATETIME.exec(trimmed);
+	// Anything the API does not produce is read by the engine's own rules (date-only → UTC
+	// midnight); offsets are kept as written, so the instant is never shifted twice.
+	const d = new Date(m ? `${m[1]}.${(m[2] ?? '').slice(0, 3).padEnd(3, '0')}${m[3] ?? 'Z'}` : trimmed);
 	return Number.isNaN(d.getTime()) ? null : d;
 }
 

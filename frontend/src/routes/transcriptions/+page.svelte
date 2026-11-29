@@ -127,10 +127,6 @@
 		return `${m}:${s.toString().padStart(2, '0')}`;
 	}
 
-	function formatDate(dateStr: string): string {
-		return formatDateTime(dateStr);
-	}
-
 	async function openDetail(id: string) {
 		selectedId = id;
 		stopAnalysisPolling();
@@ -158,12 +154,14 @@
 		if (!selectedDetail || saving) return;
 		saving = true;
 		try {
-			await fetchApi('PUT', `/api/saved-transcriptions/${selectedDetail.id}`, {
+			const saved = (await fetchApi('PUT', `/api/saved-transcriptions/${selectedDetail.id}`, {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ title: editTitle, full_text: editText })
-			});
+			})) as Partial<TranscriptionDetail>;
 			selectedDetail.title = editTitle;
 			selectedDetail.full_text = editText;
+			// the server owns updated_at (it is "now" on its clock) — show that, not a guess
+			if (saved.updated_at) selectedDetail.updated_at = saved.updated_at;
 			showToast('Сохранено');
 			const idx = transcriptions.findIndex((t) => t.id === selectedDetail!.id);
 			if (idx !== -1) transcriptions[idx].title = editTitle;
@@ -222,7 +220,9 @@
 		if (!detail.share_id || detail.share_revoked_at) return false;
 		if (!detail.share_expires_at) return true;
 		const expiresAt = parseServerDate(detail.share_expires_at);
-		return !expiresAt || expiresAt.getTime() > Date.now();
+		// Fail closed like master did (NaN > now): an expiry the server enforces must not look
+		// active here because the browser could not parse it.
+		return expiresAt !== null && expiresAt.getTime() > Date.now();
 	}
 
 	async function applyShareExpiry() {
@@ -414,7 +414,7 @@
 				<div class="card transcription-card" onclick={() => openDetail(item.id)} role="button" tabindex="0">
 					<h3 class="card-title">{item.title}</h3>
 					<div class="card-meta">
-						<span class="badge">{formatDate(item.created_at)}</span>
+						<span class="badge">{formatDateTime(item.created_at)}</span>
 						<span class="badge">{formatDuration(item.duration)}</span>
 						<span class="badge">{item.language}</span>
 					</div>

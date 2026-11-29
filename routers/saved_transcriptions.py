@@ -3,9 +3,8 @@ import json
 import os
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
@@ -14,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.auth import get_current_user
+from gigaam_transcriber.clock import local_timestamp
 from gigaam_transcriber.database import get_db
 from gigaam_transcriber.insights import extract_action_items, generate_suggested_steps
 from gigaam_transcriber.limits import check_limit
@@ -202,22 +202,10 @@ def _to_list_item(t: SavedTranscription) -> dict[str, Any]:
     }
 
 
-def _display_tz() -> tzinfo:
-    """Time zone for dates shown to users: the server and the DB run in UTC, a bare
-    ``utcnow()`` in a title is 3 h off for MSK (and shows the previous day after 00:00)."""
-    name = os.environ.get("APP_TIMEZONE", "Europe/Moscow").strip()
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
-        logger.warning("APP_TIMEZONE %r is not a valid IANA zone, using UTC", name)
-        return timezone.utc
-
-
 def _generate_default_title(duration: float) -> str:
-    now = datetime.now(_display_tz())
     mins = int(duration) // 60
     secs = int(duration) % 60
-    return f"{now.strftime('%d.%m.%Y %H:%M')} — {mins}m {secs}s"
+    return f"{local_timestamp()} — {mins}m {secs}s"
 
 
 # ── CRUD endpoints ───────────────────────────────────────────────────
