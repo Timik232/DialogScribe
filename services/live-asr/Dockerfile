@@ -7,7 +7,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY services/live-asr/requirements.txt .
+# Package index used inside the image build. Defaults to the LAN devpi mirror so builds reuse its
+# wheel cache; the pipeline's PIP_INDEX_URL never reaches `docker build` without an explicit ARG.
+# Outside the LAN pass --build-arg PIP_INDEX_URL=https://pypi.org/simple
+# pip ignores a plain-HTTP index unless its host is trusted, hence the second ARG.
+ARG PIP_INDEX_URL=http://192.168.1.48:3141/root/pypi/+simple/
+ARG PIP_TRUSTED_HOST=192.168.1.48
 RUN pip install --no-cache-dir --prefix=/install \
+    --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
     --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
 FROM python:3.12-slim
