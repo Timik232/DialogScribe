@@ -24,7 +24,7 @@ services:
       start_period: 10s
 
   dialogscribe-web:
-    image: 192.168.1.47:7002/dialogscribe@sha256:750d78f273ed4048d96aa6e794d26a69fc7f5606c5b4de16adbbbd28708efeba
+    image: 192.168.1.47:7002/dialogscribe@sha256:45b3581e1112af488fc35136cd8071c2031822799b2dff28d87455ba09a8546f
     build:
       context: .
       dockerfile: Dockerfile
