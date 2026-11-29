@@ -10,7 +10,7 @@
 
 ## Архитектура
 
-Приватный sidecar `services/live-asr` загружает одну модель GigaAM-v4 RNNT и обслуживает не более двух источников аудио одним inference-потоком. На каждый источник создаётся отдельное состояние декодера с `future_context_ms=320`. Запрос инференса ограничен таймаутом 5 секунд. При зависшем worker sidecar перестаёт быть готовым; watchdog завершает процесс, если worker не вернулся в отведённое время. Проверка `/healthz` остаётся успешной во время обычного инференса и возвращает 503 при прогреве, завершении или просроченном инференсе.
+Приватный sidecar `services/live-asr` загружает одну модель GigaAM-v4 RNNT и обслуживает не более двух источников аудио одним inference-потоком. Один sidecar обслуживает одну одновременную v2-сессию: оба её источника резервируются на всё время сессии. Второй eligible-пользователь получает `stream_unavailable` и close `4420` и может начать обычную (legacy) сессию, поэтому на время canary в `LIVE_ASR_CANARY_USER_ID` нужно указывать одного пользователя. На каждый источник создаётся отдельное состояние декодера с `future_context_ms=320`. Запрос инференса ограничен таймаутом 5 секунд. При зависшем worker sidecar перестаёт быть готовым; watchdog завершает процесс, если worker не вернулся в отведённое время. Проверка `/healthz` остаётся успешной во время обычного инференса и возвращает 503 при прогреве, завершении или просроченном инференсе.
 
 Каждое соединение sidecar резервирует поток с idle lease 120 секунд. Пока источник не передаёт PCM, web отправляет `ping`, который продлевает lease и не меняет распознанный текст или счётчики аудио. Sidecar изолирован внутренней сетью Compose, без опубликованного host-порта. Полный внутренний контракт описан в `services/live-asr/README.md`.
 
@@ -70,6 +70,6 @@ Compose-сервис sidecar включается профилем `live-asr`. �
 
 - Sidecar: `services/live-asr/live_asr/`.
 - WebSocket, состояние сессии и модели сообщений: `routers/live_hints.py`, `gigaam_transcriber/live_stream_client.py`, `gigaam_transcriber/live_stream_session.py`, `gigaam_transcriber/live_hints_models.py`, `gigaam_transcriber/ws_protocol.py`.
-- Браузерный протокол, resampler и AudioWorklet: `frontend/src/lib/services/live-hints-api.ts`, `frontend/src/lib/services/live-stream-protocol.ts`, `frontend/src/lib/audio/resampler.ts`, `frontend/src/lib/workers/pcmWorkletProcessor.ts`, `frontend/src/lib/components/LiveAudioCapture.svelte`, `frontend/src/routes/live-hints/+page.svelte`.
+- Браузерный протокол, resampler и AudioWorklet: `frontend/src/lib/services/live-hints-api.ts`, `frontend/src/lib/services/live-stream-protocol.ts`, `frontend/src/lib/audio/resampler.ts`, `frontend/src/lib/workers/pcmWorkletProcessor.ts`, `frontend/src/lib/workers/pcmWorklet.ts`, `frontend/src/lib/components/LiveAudioCapture.svelte`, `frontend/src/routes/live-hints/+page.svelte`.
 - Контрактные тесты: `tests/test_live_asr_sidecar.py`, `tests/test_live_stream_ws.py`.
 - Подробный контракт sidecar и инструкции по образу: `services/live-asr/README.md`.

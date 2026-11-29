@@ -64,7 +64,7 @@ class SidecarError(Exception):
 
 @dataclass(frozen=True)
 class SidecarSettings:
-    """Read per connection so operators can flip mode without a restart."""
+    """Read from the process environment per connection; a mode change needs a web restart."""
 
     mode: str = MODE_WINDOW
     endpoint: str = "ws://live-asr:8080"
