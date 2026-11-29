@@ -47,6 +47,7 @@ class SummaryRequest(BaseModel):
 class SummaryJobStatus(BaseModel):
     id: str
     status: str
+    cancel_requested: bool = False
     stage: str
     progress: float
     chunks_done: int
@@ -138,6 +139,8 @@ async def post_summary_job(
     saved transcriptions.
     """
     _ensure_llm()
+    if not body.text.strip():
+        raise HTTPException(status_code=400, detail="Text is empty")
     await check_limit(db, user.id, "llm_call")
 
     try:
@@ -145,14 +148,17 @@ async def post_summary_job(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    job = summary_jobs.create_summary_job(
+    try:
+        job = summary_jobs.create_summary_job(
         user.id,
         body.text,
         system_prompt,
         model=body.model,
-        llm_client=llm_client,
-        compute=compute_summary,
-    )
+            llm_client=llm_client,
+            compute=compute_summary,
+        )
+    except summary_jobs.SummaryJobLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     return summary_jobs.job_payload(job)
 
 

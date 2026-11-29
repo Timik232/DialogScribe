@@ -449,8 +449,9 @@ def _hierarchical_reduce(
     reduce call. Otherwise splits summaries into sub-groups, reduces each
     sub-group, then reduces the intermediate results (up to max_depth=2).
 
-    ``on_call`` is invoked after every LLM call (progress reporting for
-    background jobs); it runs in the caller's thread and may raise to abort.
+    ``on_call`` is invoked before every LLM call (progress reporting and the
+    cancellation check for background jobs); it runs in the caller's thread
+    and may raise to abort.
     """
     effective_model = model or llm_client.config.model
     combined = "\n\n---\n\n".join(chunk_summaries)
@@ -462,10 +463,9 @@ def _hierarchical_reduce(
             len(chunk_summaries),
             budget["used_text"],
         )
-        result = llm_client.call(reduce_prompt, combined, model_override=model)
         if on_call:
             on_call()
-        return result
+        return llm_client.call(reduce_prompt, combined, model_override=model)
 
     if max_depth <= 0:
         raise ValueError(
@@ -494,10 +494,11 @@ def _hierarchical_reduce(
     for i in range(0, len(chunk_summaries), summaries_per_group):
         group = chunk_summaries[i : i + summaries_per_group]
         group_combined = "\n\n---\n\n".join(group)
-        sub_result = llm_client.call(reduce_prompt, group_combined, model_override=model)
-        sub_results.append(sub_result)
         if on_call:
             on_call()
+        sub_results.append(
+            llm_client.call(reduce_prompt, group_combined, model_override=model)
+        )
 
     return _hierarchical_reduce(
         sub_results, reduce_prompt, llm_client, max_depth - 1, model=model, on_call=on_call
@@ -506,7 +507,9 @@ def _hierarchical_reduce(
 
 # Progress hook for background jobs: ``(stage, done, total)`` where stage is
 # "map" (chunks summarized so far) or "reduce" (merge calls so far). Called
-# from the worker thread between LLM calls; raising inside it aborts the chain.
+# from the worker thread BEFORE each LLM call — never after the last one, so a
+# cancel landing during the final call does not throw away the finished result;
+# raising inside it aborts the chain.
 ProgressCallback = Callable[[str, int, int], None]
 
 
@@ -530,19 +533,16 @@ def _generate_summary_compute(
     if len(chunks) == 1:
         if progress:
             progress("map", 0, 1)
-        summary = llm_client.call(system_prompt, chunks[0], model_override=model)
-        if progress:
-            progress("map", 1, 1)
-        return summary
+        return llm_client.call(system_prompt, chunks[0], model_override=model)
 
     # Map-reduce для длинных транскрипций
     logger.info("Map-reduce: %d chunks", len(chunks))
-    if progress:
-        progress("map", 0, len(chunks))
 
     chunk_summaries: list[str] = []
     for i, chunk in enumerate(chunks):
         logger.debug("Summarizing chunk %d/%d", i + 1, len(chunks))
+        if progress:
+            progress("map", i, len(chunks))
         chunk_prompt = (
             f"{system_prompt}\n\n"
             f"⚠️ Это часть {i + 1} из {len(chunks)} полной транскрипции. "
@@ -550,8 +550,6 @@ def _generate_summary_compute(
         )
         summary = llm_client.call(chunk_prompt, chunk, model_override=model)
         chunk_summaries.append(summary)
-        if progress:
-            progress("map", i + 1, len(chunks))
 
     reduce_prompt = (
         "Ты — редактор. Перед тобой частичные саммари одной транскрипции, "

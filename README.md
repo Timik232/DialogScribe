@@ -151,6 +151,9 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `LLM_API_KEY` | Ключ API для LLM | — |
 | `MAX_CONCURRENT_SUMMARY_JOBS` | Сколько пересказов (фоновые задания `/api/summary/jobs`) считаются одновременно; остальные ждут в очереди | `2` |
 | `SUMMARY_JOB_TTL_S` | Сколько секунд завершённый пересказ доступен для опроса; хранится только в памяти процесса (в БД не пишется, при перезапуске пропадает) | `7200` |
+| `MAX_ACTIVE_SUMMARY_JOBS_PER_USER` | Сколько пересказов (в очереди + считающихся) один пользователь может держать одновременно; сверх — 429 | `2` |
+| `SUMMARY_JOB_MAX_FINISHED_PER_USER` | Сколько завершённых пересказов на пользователя держится в памяти для опроса (старейшие вытесняются) | `20` |
+| `SUMMARY_JOB_MAX_FINISHED` | То же на всех пользователей | `500` |
 | `API_KEY` | Bearer-токен для API-авторизации | — |
 | `MAX_UPLOAD_SIZE_MB` | Макс. размер загрузки (МБ) | `2048` |
 | `DATABASE_URL` | URL базы данных. В development без переменной используется одноразовая SQLite `sqlite+aiosqlite:///./dialogscribe-dev.db` (в CWD); в production (`ENVIRONMENT=production`) переменная **обязательна** — старт упадёт без неё | `sqlite+aiosqlite:///./dialogscribe-dev.db` (только dev) |

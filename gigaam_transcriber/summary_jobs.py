@@ -41,6 +41,10 @@ class SummaryJobCancelledError(Exception):
     """Raised inside the compute thread when the user cancelled the job."""
 
 
+class SummaryJobLimitError(Exception):
+    """Raised by create_summary_job: the user already runs too many jobs."""
+
+
 @dataclass
 class SummaryJob:
     id: str
@@ -98,6 +102,12 @@ def _max_finished_total() -> int:
     return _int_env("SUMMARY_JOB_MAX_FINISHED", 500)
 
 
+def _max_active_per_user() -> int:
+    """Queued + running jobs one user may hold (each keeps its text in memory
+    while it waits for a slot)."""
+    return _int_env("MAX_ACTIVE_SUMMARY_JOBS_PER_USER", 2)
+
+
 def _semaphore() -> asyncio.Semaphore:
     # One semaphore per event loop: a loop-bound primitive must not leak
     # between loops (tests spin up several).
@@ -153,6 +163,7 @@ def job_payload(job: SummaryJob) -> dict[str, Any]:
     return {
         "id": job.id,
         "status": job.status,
+        "cancel_requested": job.cancel_requested,
         "stage": job.stage,
         "progress": round(job.progress, 3),
         "chunks_done": job.chunks_done,
@@ -187,8 +198,17 @@ def create_summary_job(
     llm_client: Any,
     compute: Callable[..., str],
 ) -> SummaryJob:
-    """Register a job and launch it detached from the request. Returns at once."""
+    """Register a job and launch it detached from the request. Returns at once.
+
+    Raises ``SummaryJobLimitError`` when the user already holds
+    ``MAX_ACTIVE_SUMMARY_JOBS_PER_USER`` queued/running jobs.
+    """
     _sweep()
+    active = sum(1 for j in _jobs.values() if j.user_id == user_id and not j.is_terminal())
+    if active >= _max_active_per_user():
+        raise SummaryJobLimitError(
+            f"Too many active summary jobs ({active}); wait for or cancel one of them"
+        )
     job = SummaryJob(
         id=str(uuid.uuid4()),
         user_id=user_id,
@@ -222,60 +242,67 @@ async def _run(
     llm_client: Any,
     compute: Callable[..., str],
 ) -> None:
-    """Carry one job to a terminal state. Never raises."""
+    """Carry one job to a terminal state; never leaves it queued/running.
+
+    The only exception that escapes is ``asyncio.CancelledError`` (event loop
+    shutdown): a task cancelled while still waiting for its slot must not stay
+    ``queued`` forever, so it is marked cancelled first.
+    """
     started = time.monotonic()
-    async with _semaphore():
-        if job.cancel_requested or job.status == CANCELLED:
-            return
-        job.status = RUNNING
-        job.started_at = datetime.now(timezone.utc)
-        loop = asyncio.get_running_loop()
+    try:
+        async with _semaphore():
+            if job.cancel_requested or job.status == CANCELLED:
+                return
+            job.status = RUNNING
+            job.started_at = datetime.now(timezone.utc)
+            loop = asyncio.get_running_loop()
 
-        def progress(stage: str, done: int, total: int) -> None:
-            # Runs in the worker thread between LLM calls.
-            if job.cancel_requested:
-                raise SummaryJobCancelledError()
-            asyncio.run_coroutine_threadsafe(_set_progress(job, stage, done, total), loop)
+            def progress(stage: str, done: int, total: int) -> None:
+                # Runs in the worker thread before each LLM call.
+                if job.cancel_requested:
+                    raise SummaryJobCancelledError()
+                asyncio.run_coroutine_threadsafe(_set_progress(job, stage, done, total), loop)
 
-        try:
-            markdown = await asyncio.to_thread(
-                compute, job.text, job.system_prompt, llm_client, job.model, progress
-            )
-        except SummaryJobCancelledError:
-            job.status, job.stage = CANCELLED, CANCELLED
-        except asyncio.CancelledError:
-            job.status, job.stage = CANCELLED, CANCELLED
+            try:
+                markdown = await asyncio.to_thread(
+                    compute, job.text, job.system_prompt, llm_client, job.model, progress
+                )
+            except SummaryJobCancelledError:
+                job.status, job.stage = CANCELLED, CANCELLED
+            except ValueError as exc:
+                logger.warning("Summary job %s rejected: %s", job.id, exc)
+                job.status, job.stage = FAILED, "error"
+                job.error = {"code": "invalid_request", "message": str(exc)}
+            except ConnectionError:
+                logger.warning("Summary job %s: LLM provider unavailable", job.id)
+                job.status, job.stage = FAILED, "error"
+                job.error = {
+                    "code": "upstream_unavailable",
+                    "message": "Upstream LLM provider is unavailable",
+                }
+            except Exception:
+                logger.exception("Summary job %s failed", job.id)
+                job.status, job.stage = FAILED, "error"
+                job.error = {"code": "internal_error", "message": "Internal server error"}
+            else:
+                job.status, job.stage, job.progress = COMPLETED, "done", 1.0
+                job.result = {"summary_markdown": markdown}
+            finally:
+                job.drop_input()
+
             job.finished_at = datetime.now(timezone.utc)
-            job.drop_input()
-            raise
-        except ValueError as exc:
-            logger.warning("Summary job %s rejected: %s", job.id, exc)
-            job.status, job.stage = FAILED, "error"
-            job.error = {"code": "invalid_request", "message": str(exc)}
-        except ConnectionError:
-            logger.warning("Summary job %s: LLM provider unavailable", job.id)
-            job.status, job.stage = FAILED, "error"
-            job.error = {
-                "code": "upstream_unavailable",
-                "message": "Upstream LLM provider is unavailable",
-            }
-        except Exception:
-            logger.exception("Summary job %s failed", job.id)
-            job.status, job.stage = FAILED, "error"
-            job.error = {"code": "internal_error", "message": "Internal server error"}
-        else:
-            job.status, job.stage, job.progress = COMPLETED, "done", 1.0
-            job.result = {"summary_markdown": markdown}
-        finally:
-            job.drop_input()
-
-        job.finished_at = datetime.now(timezone.utc)
-        logger.info(
-            "Summary job %s %s in %.1fs",
-            job.id,
-            job.status,
-            time.monotonic() - started,
-        )
+            logger.info(
+                "Summary job %s %s in %.1fs",
+                job.id,
+                job.status,
+                time.monotonic() - started,
+            )
+    except asyncio.CancelledError:
+        if not job.is_terminal():
+            job.status, job.stage = CANCELLED, CANCELLED
+        job.finished_at = job.finished_at or datetime.now(timezone.utc)
+        job.drop_input()
+        raise
 
     if job.status == COMPLETED:
         await _track_usage(job.id, job.user_id)

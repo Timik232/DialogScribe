@@ -36,9 +36,9 @@ export type JobEventHandler<T extends PollableJob = JobStatus> = (job: T) => voi
 export interface PollerOptions<T extends PollableJob = JobStatus> {
 	/** Endpoint polled for the job; defaults to the transcription job route. */
 	path?: string;
-	/** Milliseconds between polls while active; grows slowly when hidden. */
+	/** Milliseconds between polls while active; backs off when hidden or after failed polls. */
 	intervalMs?: number;
-	/** Hard cap for the backoff interval when the tab is hidden. */
+	/** Hard cap for the backoff interval (hidden tab, failed polls). */
 	maxIntervalMs?: number;
 	onUpdate: JobEventHandler<T>;
 	onError?: (err: unknown) => void;
@@ -57,6 +57,8 @@ export interface PollerOptions<T extends PollableJob = JobStatus> {
 export class JobPoller<T extends PollableJob = JobStatus> {
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private cancelled = false;
+	private inFlight = false;
+	private failures = 0;
 	private readonly path: string;
 	private readonly intervalMs: number;
 	private readonly maxIntervalMs: number;
@@ -93,22 +95,33 @@ export class JobPoller<T extends PollableJob = JobStatus> {
 		}
 	};
 
+	/**
+	 * Current poll interval: backs off in a hidden tab and after failed polls
+	 * (network drop, server restart); a successful poll resets it.
+	 */
 	private currentInterval(): number {
-		return document.visibilityState === "hidden"
-			? Math.min(this.intervalMs * 3, this.maxIntervalMs)
-			: this.intervalMs;
+		const hidden = document.visibilityState === "hidden";
+		const factor = 3 ** Math.max(this.failures, hidden ? 1 : 0);
+		return Math.min(this.intervalMs * factor, this.maxIntervalMs);
 	}
 
 	private async poll(): Promise<void> {
-		if (this.cancelled) return;
+		// visibilitychange while a request is in flight must not stack a second
+		// one: two parallel 401s would race the token refresh.
+		if (this.cancelled || this.inFlight) return;
+		this.inFlight = true;
 		let job: T | null = null;
 		try {
 			job = await fetchApi<T>("GET", this.path);
 		} catch (err) {
+			this.failures += 1;
 			this.onError?.(err);
+		} finally {
+			this.inFlight = false;
 		}
 		if (this.cancelled) return;
 		if (job) {
+			this.failures = 0;
 			this.onUpdate(job);
 			if (isTerminal(job)) return;
 		}

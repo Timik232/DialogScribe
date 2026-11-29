@@ -5,10 +5,12 @@ and the client going away, NOT auto-saved):
 - POST /api/summary/jobs returns 202 + job id at once; the chain runs detached
 - the job completes even though nobody polls
 - GET /api/summary/jobs/{id} exposes status/progress/result for polling
-- DELETE stops a running job between LLM calls
+- DELETE stops a running job between LLM calls (a cancel landing during the
+  final call keeps the finished result)
 - nothing lands in saved_transcriptions
 - users only see their own jobs; unknown templates are rejected at creation
-- finished jobs expire (TTL / per-user cap); busy server queues new jobs
+- finished jobs expire (TTL / per-user cap); busy server queues new jobs;
+  a user holds at most MAX_ACTIVE_SUMMARY_JOBS_PER_USER queued/running jobs
 """
 
 import asyncio
@@ -252,6 +254,104 @@ class TestSummaryJobsApi:
             assert _wait_terminal(c, first["id"])["status"] == "completed"
             assert c.get(f"/api/summary/jobs/{second['id']}").json()["status"] == "cancelled"
 
+    def test_cancel_during_the_final_call_keeps_the_result(self, client):
+        """The hook runs before each call and never after the last one: a
+        cancel that lands while the final call is in flight does not discard
+        the finished result."""
+        c, _, _ = client
+        last_call = threading.Event()
+
+        def compute(text, system_prompt, llm_client, model, progress):
+            for i in range(3):
+                progress("map", i, 3)
+                if i == 2:
+                    last_call.set()
+                time.sleep(0.15)
+            return "# Итог последнего вызова"
+
+        with patch("routers.analysis.llm_client", _llm_configured()), patch(
+            "routers.analysis.compute_summary", compute
+        ):
+            job = _create(c).json()
+            assert last_call.wait(3)
+            resp = c.delete(f"/api/summary/jobs/{job['id']}")
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "running"
+            assert resp.json()["cancel_requested"] is True
+            final = _wait_terminal(c, job["id"])
+        assert final["status"] == "completed"
+        assert final["result"]["summary_markdown"] == "# Итог последнего вызова"
+
+    def test_active_jobs_per_user_are_capped(self, client, monkeypatch):
+        c, _, _ = client
+        monkeypatch.setenv("MAX_ACTIVE_SUMMARY_JOBS_PER_USER", "2")
+        release = threading.Event()
+        started = threading.Barrier(3)  # both workers + the test thread
+
+        def compute(text, system_prompt, llm_client, model, progress):
+            started.wait(3)
+            release.wait(5)
+            progress("map", 0, 1)
+            return f"summary of {text}"
+
+        with patch("routers.analysis.llm_client", _llm_configured()), patch(
+            "routers.analysis.compute_summary", compute
+        ):
+            first = _create(c, text="one").json()
+            second = _create(c, text="two").json()
+            assert started.wait(3), "both jobs did not start"
+            assert _create(c, text="three").status_code == 429
+            release.set()
+            assert _wait_terminal(c, first["id"])["status"] == "completed"
+            assert _wait_terminal(c, second["id"])["status"] == "completed"
+        # Finished jobs do not count: the user can start again.
+        with patch("routers.analysis.llm_client", _llm_configured()), patch(
+            "routers.analysis.compute_summary", compute
+        ):
+            release.set()
+            third = _create(c, text="three").json()
+        assert third["status"] in ("queued", "running", "completed")
+
+    def test_empty_text_is_rejected(self, client):
+        c, _, _ = client
+        with patch("routers.analysis.llm_client", _llm_configured()):
+            assert _create(c, text="   \n").status_code == 400
+
+    def test_task_cancelled_while_queued_marks_the_job_cancelled(self, client, monkeypatch):
+        """Loop shutdown cancels the asyncio task of a job still waiting for
+        its slot; the job must not stay ``queued`` forever."""
+        c, _, _ = client
+        monkeypatch.setenv("MAX_CONCURRENT_SUMMARY_JOBS", "1")
+        release = threading.Event()
+        started = threading.Event()
+
+        def blocker(text, system_prompt, llm_client, model, progress):
+            if text == "first":
+                started.set()
+                release.wait(5)
+            progress("map", 0, 1)
+            return f"summary of {text}"
+
+        with patch("routers.analysis.llm_client", _llm_configured()), patch(
+            "routers.analysis.compute_summary", blocker
+        ):
+            first = _create(c, text="first").json()
+            assert started.wait(3)
+            second = _create(c, text="second").json()
+            assert second["status"] == "queued"
+            from gigaam_transcriber import summary_jobs
+
+            task = next(
+                t for t in summary_jobs._tasks if t.get_name() == f"summary-job-{second['id']}"
+            )
+            task.get_loop().call_soon_threadsafe(task.cancel)
+            release.set()
+            final = _wait_terminal(c, second["id"])
+            assert _wait_terminal(c, first["id"])["status"] == "completed"
+        assert final["status"] == "cancelled"
+        assert final["finished_at"] is not None
+        assert final["result"] is None
+
     def test_busy_server_queues_the_second_job(self, client, monkeypatch):
         c, _, _ = client
         monkeypatch.setenv("MAX_CONCURRENT_SUMMARY_JOBS", "1")
@@ -383,9 +483,10 @@ class TestComputeProgressPlumbing:
         assert out == "часть"
         chunks = llm.call.call_count - 1  # map calls + one simple reduce
         assert chunks >= 2
-        assert seen == [("map", 0, chunks)] + [
-            ("map", i, chunks) for i in range(1, chunks + 1)
-        ] + [("reduce", 0, 1), ("reduce", 1, 1)]
+        assert seen == [("map", i, chunks) for i in range(chunks)] + [
+            ("reduce", 0, 1),
+            ("reduce", 1, 1),
+        ]
 
     def test_single_chunk_sequence(self):
         from gigaam_transcriber.summarizer import _generate_summary_compute
@@ -394,7 +495,8 @@ class TestComputeProgressPlumbing:
         seen: list[tuple[str, int, int]] = []
         _generate_summary_compute("Короткий текст.", "промпт", llm, None, lambda *a: seen.append(a))
         assert llm.call.call_count == 1
-        assert seen == [("map", 0, 1), ("map", 1, 1)]
+        # The hook runs before each call only: nothing after the last one.
+        assert seen == [("map", 0, 1)]
 
     def test_raising_in_progress_hook_aborts_before_the_next_call(self):
         from gigaam_transcriber.summarizer import _generate_summary_compute

@@ -43,7 +43,22 @@ function createAuthStore() {
 		}
 	}
 
+	let refreshInFlight: Promise<string | null> | null = null;
+
 	async function refresh(): Promise<string | null> {
+		// Single-flight: two parallel 401s (e.g. a poll stacked on a request)
+		// would otherwise send two /api/auth/refresh calls with the same cookie,
+		// and the backend treats a reused refresh token as theft.
+		if (refreshInFlight) return refreshInFlight;
+		refreshInFlight = doRefresh();
+		try {
+			return await refreshInFlight;
+		} finally {
+			refreshInFlight = null;
+		}
+	}
+
+	async function doRefresh(): Promise<string | null> {
 		try {
 			const data = await refreshToken();
 			update((s) => ({
