@@ -12,10 +12,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
+# Only the dependency manifests go before the pip layer: a COPY of the sources here
+# invalidated it on every commit, so each build re-resolved and re-downloaded the whole
+# dev set (about 4 of the job's 7.5 minutes). The sources are copied after it.
 COPY requirements.dev.txt pyproject.toml README.md ./
-COPY gigaam_transcriber ./gigaam_transcriber
 RUN python -m pip install --no-cache-dir --upgrade pip \
     && python -m pip install --no-cache-dir -r requirements.dev.txt \
     && python -m pip check
+COPY gigaam_transcriber ./gigaam_transcriber
 
 ENV PYTHONPATH=/workspace
