@@ -3,6 +3,7 @@ import {
 	BACKLOG_LIMIT_BYTES,
 	advertisesStream,
 	encodePcmPacket,
+	MAX_PACKET_SAMPLES,
 	PcmSequencer,
 	readStreamAck,
 	type LivePreviewMessage,
@@ -293,8 +294,14 @@ export class LiveHintsClient {
 			this.onBacklog(this.ws.bufferedAmount);
 			return false;
 		}
-		const seq = this.sequencer.nextSeq(source === 'mic' ? 1 : 2);
-		this.ws.send(encodePcmPacket(source === 'mic' ? 1 : 2, seq, samples));
+		// Validate before touching the sequencer: a rejected packet must not
+		// consume a sequence number (the wire would see a gap).
+		const tag = source === 'mic' ? 1 : 2;
+		if (samples.length < 1 || samples.length > MAX_PACKET_SAMPLES) {
+			throw new RangeError(`PCM packet must carry 1..${MAX_PACKET_SAMPLES} samples, got ${samples.length}`);
+		}
+		const seq = this.sequencer.nextSeq(tag);
+		this.ws.send(encodePcmPacket(tag, seq, samples));
 		return true;
 	}
 

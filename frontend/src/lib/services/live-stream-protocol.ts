@@ -67,6 +67,21 @@ export function encodePcmPacket(source: LiveSource, seq: number, pcm: Int16Array
 	return bytes;
 }
 
+/**
+ * Split PCM into consecutive packets of at most `packetSamples` samples:
+ * full packets first, then the remainder (1..packetSamples-1). Nothing in,
+ * nothing out. The flush path uses it so a trailing buffer can never exceed
+ * the wire limit.
+ */
+export function splitPcmPackets(samples: Int16Array, packetSamples: number): Int16Array[] {
+	const size = Math.min(Math.max(1, Math.floor(packetSamples)), MAX_PACKET_SAMPLES);
+	const out: Int16Array[] = [];
+	for (let offset = 0; offset < samples.length; offset += size) {
+		out.push(samples.slice(offset, Math.min(offset + size, samples.length)));
+	}
+	return out;
+}
+
 export interface DecodedPcmPacket {
 	source: number;
 	seq: number;

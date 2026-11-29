@@ -12,6 +12,7 @@
  *               {type:'flushed'}
  */
 import { StreamingResampler } from '../audio/resampler.ts';
+import { splitPcmPackets } from '../services/live-stream-protocol.ts';
 
 // lib.dom has no AudioWorklet globals yet; they exist in every worklet scope.
 declare class AudioWorkletProcessor {
@@ -65,10 +66,10 @@ class PcmStreamProcessor extends AudioWorkletProcessor implements Processor {
 			this.running = false;
 			const tail = this.resampler ? this.resampler.flush() : new Int16Array(0);
 			if (tail.length) this.pending = concat(this.pending, tail);
-			if (this.pending.length) {
-				this.post(this.pending);
-				this.pending = new Int16Array(0);
-			}
+			// A 44.1 kHz tail can push the buffer past packetSamples: emit it as
+			// consecutive wire-sized packets, then acknowledge.
+			for (const packet of splitPcmPackets(this.pending, this.packetSamples)) this.post(packet);
+			this.pending = new Int16Array(0);
 			this.port.postMessage({ type: 'flushed' });
 		}
 	}

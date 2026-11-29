@@ -10,8 +10,10 @@ import {
 	PcmSequencer,
 	previewText,
 	readStreamAck,
-	advertisesStream
+	advertisesStream,
+	splitPcmPackets
 } from './live-stream-protocol.ts';
+import { StreamingResampler } from '../audio/resampler.ts';
 
 test('packet layout: tag, u32 LE seq, PCM16LE samples', () => {
 	const bytes = encodePcmPacket(2, 0x01020304, new Int16Array([-1, 32767, -32768]));
@@ -97,6 +99,59 @@ test('discardPreviews keeps committed text and drops drafts', () => {
 	s = applyPreview(s, { type: 'preview', source: 1, epoch: 0, words: [{ n: 5, text: 'again', start: 0, end: 0 }] });
 	s = discardPreviews(s, 1);
 	assert.equal(previewText(s)[1], '');
+});
+
+test('splitPcmPackets: full packets first, remainder last, order preserved', () => {
+	const sizes = (samples: Int16Array, packetSamples = 1600) => splitPcmPackets(samples, packetSamples).map((p) => p.length);
+	const ramp = (n: number) => Int16Array.from({ length: n }, (_, i) => (i % 30000) - 15000);
+	assert.deepEqual(sizes(ramp(1611)), [1600, 11]);
+	assert.deepEqual(sizes(ramp(1600)), [1600]);
+	assert.deepEqual(sizes(ramp(3200)), [1600, 1600]);
+	assert.deepEqual(sizes(ramp(0)), []);
+	assert.deepEqual(sizes(ramp(1)), [1]);
+	assert.deepEqual(sizes(ramp(3199)), [1600, 1599]);
+	assert.deepEqual(sizes(ramp(5), 2), [2, 2, 1]);
+	assert.deepEqual(sizes(ramp(5), 0), [1, 1, 1, 1, 1], 'degenerate size is clamped to 1');
+	assert.deepEqual(sizes(ramp(5000), 9999), [1600, 1600, 1600, 200], 'a larger request is clamped to the wire limit');
+	// Total sample count and order are preserved end to end.
+	const source = ramp(4811);
+	const chunks = splitPcmPackets(source, 1600);
+	assert.equal(chunks.reduce((a, c) => a + c.length, 0), source.length);
+	assert.deepEqual(chunks.flatMap((c) => [...c]), [...source]);
+});
+
+test('44.1 kHz flush: pending + resampler tail above 1600 is split into wire-sized packets', () => {
+	// Same framing as the worklet: emit 1600 while streaming, flush() at the end.
+	let found = 0;
+	for (let n = 42000; n < 46200 && found < 5; n += 1) {
+		const res = new StreamingResampler(44100);
+		let pending = new Int16Array(0) as Int16Array<ArrayBufferLike>;
+		const emit = (pcm: Int16Array<ArrayBufferLike>) => {
+			pending = pending.length ? Int16Array.from([...pending, ...pcm]) : pcm;
+		};
+		const packets: Int16Array<ArrayBufferLike>[] = [];
+		let fed = 0;
+		while (fed < n) {
+			const size = Math.min(128, n - fed);
+			emit(res.process([new Float32Array(size).map((_, i) => Math.sin((fed + i) / 20))]));
+			while (pending.length >= 1600) {
+				packets.push(pending.slice(0, 1600));
+				pending = pending.slice(1600);
+			}
+			fed += size;
+		}
+		const tail = res.flush();
+		const oversized = pending.length + tail.length;
+		if (oversized <= 1600) continue;
+		found++;
+		if (pending.length) emit(tail);
+		const flushed = pending.length ? splitPcmPackets(pending, 1600) : [];
+		assert.ok(flushed.length >= 2, 'oversize flush is split');
+		assert.ok(flushed.every((p) => p.length >= 1 && p.length <= 1600));
+		const total = [...packets, ...flushed].reduce((a, p) => a + p.length, 0);
+		assert.equal(total, Math.ceil((n * 160) / 441), 'no sample lost or duplicated');
+	}
+	assert.equal(found, 5, 'the oversized case exists at 44.1 kHz');
 });
 
 test('negotiation helpers read the v2 ack strictly', () => {

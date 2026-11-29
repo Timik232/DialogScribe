@@ -86,6 +86,12 @@
 		streamCapture = null;
 	}
 
+	/** One lost tail (failed flush or failed send) poisons the whole capture. */
+	function failTail(): void {
+		tailIncomplete = true;
+		void stopStreamRecording();
+	}
+
 	$effect(() => {
 		return () => {
 			if (mode === 'stream') halt();
@@ -289,13 +295,17 @@
 				{ mic: micStream ?? undefined, tab: tabStream ?? undefined },
 				{
 					maxPacketSamples,
-					onPacket: (source, samples) => onpacket?.(source, samples),
+					// A failed send of trailing audio is a lost tail, never a clean stop.
+					onPacket: (source, samples) => {
+						try {
+							onpacket?.(source, samples);
+						} catch (err) {
+							console.error('Live PCM packet send failed:', err);
+							failTail();
+						}
+					},
 					onEnded: () => stopStreamRecording(),
-					onDrainFailed: () => {
-						// One lost tail poisons the whole capture: stop now, report incomplete.
-						tailIncomplete = true;
-						void stopStreamRecording();
-					}
+					onDrainFailed: failTail
 				}
 			);
 
