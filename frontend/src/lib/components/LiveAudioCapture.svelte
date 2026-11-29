@@ -1,14 +1,26 @@
 <script lang="ts">
 	import MicSelector from './MicSelector.svelte';
+	import { LiveDrainError, PcmCaptureError, PcmStreamCapture } from '$lib/workers/pcmWorklet';
+	import type { LiveSourceName } from '$lib/services/live-stream-protocol';
 
 	let {
+		mode = 'legacy',
+		maxPacketSamples = 1600,
+		paused = false,
 		onstart,
 		onstop,
-		onchunk
+		onchunk,
+		onpacket
 	}: {
-		onstart?: () => void;
-		onstop?: () => void;
+		/** 'legacy' = v1 MediaRecorder (unchanged); 'stream' = v2 AudioWorklet. */
+		mode?: 'legacy' | 'stream';
+		maxPacketSamples?: number;
+		/** Server barrier is active (v2): the indicator shows the paused state. */
+		paused?: boolean;
+		onstart?: () => void | Promise<void>;
+		onstop?: (complete: boolean) => void;
 		onchunk?: (audio: ArrayBuffer, source: 'mic' | 'tab') => void;
+		onpacket?: (source: LiveSourceName, samples: Int16Array) => void;
 	} = $props();
 
 	let micEnabled = $state(true);
@@ -27,6 +39,58 @@
 	let micSendTimer: ReturnType<typeof setInterval> | null = null;
 	let tabSendTimer: ReturnType<typeof setInterval> | null = null;
 	let selectedMicId = $state("");
+
+	let streamCapture: PcmStreamCapture | null = null;
+	let draining = $state(false);
+	let drainTask: Promise<void> | null = null;
+	/** A tail could not be flushed: the next onstop reports an incomplete result. */
+	let tailIncomplete = $state(false);
+
+	function streamErrorMessage(err: unknown): string {
+		if (err instanceof PcmCaptureError) {
+			if (err.code === 'unsupported') {
+				return 'Потоковый режим не поддерживается этим браузером (нужен AudioWorklet). Начните обычную сессию.';
+			}
+			if (err.code === 'worklet_load') {
+				return 'Не удалось загрузить аудиомодуль потокового режима. Начните обычную сессию или обновите страницу.';
+			}
+		}
+		return 'Ошибка захвата аудио. Проверьте разрешения.';
+	}
+
+	/** v2: flush the trailing partial packet before a pause/stop control frame. */
+	export function drain(): Promise<void> {
+		if (tailIncomplete) return Promise.reject(new LiveDrainError('A source tail was already lost'));
+		if (drainTask) return drainTask;
+		const capture = streamCapture;
+		if (!capture) return Promise.resolve();
+		draining = true;
+		drainTask = capture
+			.drain()
+			.finally(() => {
+				draining = false;
+				drainTask = null;
+			});
+		return drainTask;
+	}
+
+	/** v2: new epoch after the server's `resumed` ack. Never after a lost tail. */
+	export function resumeCapture(): void {
+		if (tailIncomplete) return;
+		streamCapture?.resume();
+	}
+
+	/** v2: stop immediately without draining (failure paths). */
+	export function halt(): void {
+		streamCapture?.halt();
+		streamCapture = null;
+	}
+
+	$effect(() => {
+		return () => {
+			if (mode === 'stream') halt();
+		};
+	});
 
 	function formatDuration(total: number): string {
 		const h = Math.floor(total / 3600);
@@ -124,6 +188,11 @@
 		errorMessage = '';
 		status = 'idle';
 
+		if (mode === 'stream') {
+			await startStreamRecording();
+			return;
+		}
+
 		try {
 			if (micEnabled) {
 				const micConstraints: boolean | MediaTrackConstraints = selectedMicId
@@ -179,6 +248,113 @@
 		}
 	}
 
+	/** v2: acquire the same devices, then stream PCM through the worklet. */
+	async function startStreamRecording(): Promise<void> {
+		let micStream: MediaStream | null = null;
+		let tabStream: MediaStream | null = null;
+		try {
+			if (micEnabled) {
+				const micConstraints: boolean | MediaTrackConstraints = selectedMicId
+					? { deviceId: { exact: selectedMicId } }
+					: true;
+				micStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints });
+			}
+
+			if (tabAudioEnabled) {
+				const rawStream = await navigator.mediaDevices.getDisplayMedia({
+					audio: true,
+					video: true  // required by browsers to show picker
+				});
+				// Extract audio tracks BEFORE stopping video tracks
+				const audioTracks = rawStream.getAudioTracks();
+				if (audioTracks.length === 0) {
+					rawStream.getTracks().forEach(t => t.stop());
+					throw new DOMException('No audio track captured', 'NotAllowedError');
+				}
+				tabStream = new MediaStream(audioTracks);
+				rawStream.getVideoTracks().forEach(t => t.stop());
+			}
+
+			if (!micEnabled && !tabAudioEnabled) {
+				status = 'error';
+				errorMessage = 'Включите хотя бы один источник аудио';
+				return;
+			}
+
+			// The page may need the server's `resumed` ack before any audio.
+			await onstart?.();
+
+			tailIncomplete = false;
+			streamCapture = await PcmStreamCapture.create(
+				{ mic: micStream ?? undefined, tab: tabStream ?? undefined },
+				{
+					maxPacketSamples,
+					onPacket: (source, samples) => onpacket?.(source, samples),
+					onEnded: () => stopStreamRecording(),
+					onDrainFailed: () => {
+						// One lost tail poisons the whole capture: stop now, report incomplete.
+						tailIncomplete = true;
+						void stopStreamRecording();
+					}
+				}
+			);
+
+			recording = true;
+			status = 'recording';
+			seconds = 0;
+			timerInterval = setInterval(() => {
+				seconds++;
+			}, 1000);
+		} catch (err: unknown) {
+			micStream?.getTracks().forEach((t) => t.stop());
+			tabStream?.getTracks().forEach((t) => t.stop());
+			streamCapture?.halt();
+			streamCapture = null;
+			status = 'error';
+			if (err instanceof DOMException && err.message === 'No audio track captured') {
+				errorMessage = 'Не удалось захватить звук устройства. Попробуйте выбрать вкладку.';
+			} else if (err instanceof DOMException && err.name === 'NotAllowedError') {
+				errorMessage = 'Разрешение на захват аудио отклонено';
+			} else {
+				errorMessage = streamErrorMessage(err);
+			}
+		}
+	}
+
+	/** v2: local stop. Drains first so the server receives the tail. */
+	async function stopStreamRecording(): Promise<void> {
+		const capture = streamCapture;
+		streamCapture = null;
+		const interrupted = tailIncomplete;
+		let complete = !interrupted;
+		if (capture) {
+			if (!interrupted && !drainTask) {
+				draining = true;
+				drainTask = capture.drain().finally(() => {
+					draining = false;
+						drainTask = null;
+				});
+			}
+			try {
+				if (!interrupted) await drainTask;
+			} catch {
+				/* the page is told the tail is incomplete */
+				complete = false;
+			}
+			capture.halt();
+		}
+		if (timerInterval) {
+			clearInterval(timerInterval);
+			timerInterval = null;
+		}
+		seconds = 0;
+		recording = false;
+		status = 'idle';
+		const result = complete;
+		tailIncomplete = false;
+		onstop?.(result);
+	}
+
 	function cleanupStreams(): void {
 		if (micSendTimer) { clearInterval(micSendTimer); micSendTimer = null; }
 		if (tabSendTimer) { clearInterval(tabSendTimer); tabSendTimer = null; }
@@ -197,6 +373,10 @@
 	}
 
 	function stopRecording(): void {
+		if (mode === 'stream') {
+			void stopStreamRecording();
+			return;
+		}
 		cleanupStreams();
 
 		if (timerInterval) {
@@ -207,7 +387,7 @@
 
 		recording = false;
 		status = 'idle';
-		onstop?.();
+		onstop?.(true);
 	}
 </script>
 
@@ -223,14 +403,14 @@
 			Начать запись
 		</button>
 	{:else}
-		<div class="recording-indicator">
+		<div class="recording-indicator" class:paused>
 			<span class="pulse-dot"></span>
 			<span class="timer">{formatDuration(seconds)}</span>
-			<button class="btn-stop" onclick={stopRecording} type="button">
+			<button class="btn-stop" onclick={stopRecording} type="button" disabled={draining}>
 				<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
 					<rect x="6" y="6" width="12" height="12" rx="1" />
 				</svg>
-				Стоп
+				{draining ? 'Завершение…' : paused && mode === 'stream' ? 'Пауза' : 'Стоп'}
 			</button>
 		</div>
 	{/if}
@@ -312,6 +492,18 @@
 
 	.btn-stop:active {
 		opacity: 0.8;
+	}
+
+	.btn-stop:disabled {
+		opacity: 0.6;
+		cursor: progress;
+	}
+
+	/* ── Paused (server barrier) ── */
+	.recording-indicator.paused .pulse-dot {
+		animation: none;
+		opacity: 0.4;
+		background: var(--color-muted);
 	}
 
 	/* ── Recording indicator row ── */

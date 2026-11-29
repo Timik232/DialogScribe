@@ -1,16 +1,31 @@
 <script lang="ts">
 	import { authStore } from '$lib/stores/auth';
 	import { fetchApi } from '$lib/services/api';
-	import { LiveHintsClient, type LiveTranscriptSegment } from '$lib/services/live-hints-api';
+	import { LiveHintsClient, LiveNegotiationError, type LiveTranscriptSegment } from '$lib/services/live-hints-api';
+	import {
+		applyPreview,
+		applyTranscript,
+		discardPreviews,
+		initialStreamState,
+		previewText
+	} from '$lib/services/live-stream-protocol';
+	import { LiveDrainError } from '$lib/workers/pcmWorklet';
 	import LiveAudioCapture from '$lib/components/LiveAudioCapture.svelte';
 	import TranscriptView from '$lib/components/TranscriptView.svelte';
 	import SpeakingStatsBar from '$lib/components/SpeakingStatsBar.svelte';
 
-	let transcriptSegments: LiveTranscriptSegment[] = $state([]);
+	type PendingDrain = 'none' | 'pause' | 'resume' | 'stop';
+
+	/** Committed segments plus the nonpersistent per-source preview drafts. */
+	let stream = $state(initialStreamState());
+	let transcriptSegments: LiveTranscriptSegment[] = $derived(stream.segments);
+	const previewLines = $derived(previewText(stream));
+	const hasPreview = $derived(Boolean(previewLines[1] || previewLines[2]));
 	let sessionActive = $state(false);
 	let wsConnected = $state(false);
 	let sessionStatus: 'idle' | 'connecting' | 'active' | 'error' | 'reconnecting' | 'connection_lost' = $state('idle');
 	let wsClient: LiveHintsClient | null = $state(null);
+	let capture: LiveAudioCapture | undefined = $state();
 	let transcriptContainer: HTMLDivElement | undefined = $state();
 	let errorMessage = $state('');
 	let errorTimer: ReturnType<typeof setTimeout> | undefined;
@@ -20,6 +35,14 @@
 	let recordingPaused = $state(false);
 	let sessionSeconds = $state(0);
 	let sessionTimer: ReturnType<typeof setInterval> | undefined;
+	/** 'legacy' = v1 MediaRecorder; 'stream' = negotiated pcm_stream_v2. */
+	let audioMode = $state<'legacy' | 'stream'>('legacy');
+	let maxPacketSamples = $state(1600);
+	let pendingDrain = $state<PendingDrain>('none');
+	let streamRefused = $state(false);
+	let incomplete = $state(false);
+	/** A stop requested while a barrier is in flight runs once that barrier settles. */
+	let stopQueued = $state(false);
 
 	const backpressureActive = $derived(
 		backpressure.dropped > 0 ||
@@ -27,6 +50,10 @@
 			(backpressure.recvCap > 0 && backpressure.recv / backpressure.recvCap >= 0.8) ||
 			(backpressure.processCap > 0 && backpressure.process / backpressure.processCap >= 0.8)
 	);
+
+	const busy = $derived(pendingDrain !== 'none');
+	/** v2: save after the `stopped` ack, or an explicitly finalized incomplete result. */
+	const canSave = $derived(audioMode === 'legacy' || !sessionActive);
 
 	const totalWords = $derived(
 		transcriptSegments.reduce((acc, s) => acc + s.text.trim().split(/\s+/).filter(Boolean).length, 0)
@@ -61,7 +88,7 @@
 	}
 
 	async function saveTranscript(): Promise<void> {
-		if (saveState === 'saving' || transcriptSegments.length === 0) return;
+		if (saveState === 'saving' || transcriptSegments.length === 0 || !canSave) return;
 		saveState = 'saving';
 		try {
 			await fetchApi('POST', '/api/saved-transcriptions', {
@@ -84,12 +111,10 @@
 		}
 	}
 
-	function togglePause(): void {
-		recordingPaused = !recordingPaused;
-	}
-
 	$effect(() => {
 		transcriptSegments;
+		previewLines[1];
+		previewLines[2];
 		if (transcriptContainer) {
 			const list = transcriptContainer.querySelector('.transcript-list');
 			if (list) {
@@ -104,6 +129,7 @@
 				wsClient.disconnect();
 				wsClient = null;
 			}
+			capture?.halt();
 			if (sessionTimer) clearInterval(sessionTimer);
 			sessionActive = false;
 			wsConnected = false;
@@ -118,19 +144,79 @@
 		return token;
 	}
 
-	async function startSession(): Promise<void> {
+	const INCOMPLETE_MESSAGES = {
+		overflow: 'Сервер не успевал обрабатывать аудио — результат неполный. Сохранён только подтверждённый текст.',
+		backlog: 'Соединение не успевало передавать аудио — запись остановлена, результат неполный.',
+		closed: 'Соединение с сервером прервано — результат неполный. Сохранён только подтверждённый текст.',
+		timeout: 'Сервер не подтвердил завершение — результат может быть неполным.',
+		incomplete: 'Поток распознавания прерван — результат неполный. Сохранён только подтверждённый текст.'
+	} as const;
+
+	/** v2 failure path: keep committed text, drop drafts, stop capture, close. */
+	function handleInterruption(reason: keyof typeof INCOMPLETE_MESSAGES): void {
+		if (!sessionActive) return;
+		stream = discardPreviews(stream);
+		capture?.halt();
+		if (wsClient) {
+			wsClient.disconnect();
+			wsClient = null;
+		}
+		if (sessionTimer) {
+			clearInterval(sessionTimer);
+			sessionTimer = undefined;
+		}
+		sessionActive = false;
+		wsConnected = false;
+		recordingPaused = false;
+		pendingDrain = 'none';
+		stopQueued = false;
+		sessionStatus = 'error';
+		incomplete = true;
+		if (errorTimer) clearTimeout(errorTimer);
+		errorMessage = INCOMPLETE_MESSAGES[reason];
+	}
+
+	/** v2 barrier: flush the tail, send the control frame, wait for its ack. */
+	async function barrier(kind: 'pause' | 'stop'): Promise<boolean> {
+		const client = wsClient;
+		if (!client || pendingDrain !== 'none') return false;
+		pendingDrain = kind;
+		try {
+			await capture?.drain();
+			await client.control(kind);
+			stream = discardPreviews(stream);
+			return true;
+		} catch (err) {
+			const code = err instanceof LiveNegotiationError || err instanceof LiveDrainError ? err.code : '';
+			handleInterruption(code === 'timeout' ? 'timeout' : 'incomplete');
+			return false;
+		} finally {
+			pendingDrain = 'none';
+		}
+	}
+
+	async function startSession(forceLegacy = false): Promise<void> {
 		sessionStatus = 'connecting';
 		errorMessage = '';
+		incomplete = false;
 		try {
 			const token = getToken();
 			const client = new LiveHintsClient();
 
 			client.onTranscript = (segment) => {
-				transcriptSegments = [...transcriptSegments, segment];
+				stream = applyTranscript(stream, segment);
+			};
+
+			client.onPreview = (preview) => {
+				if (audioMode === 'stream') stream = applyPreview(stream, preview);
 			};
 
 			client.onError = (error) => {
 				console.error('Live mode error:', error);
+				if (audioMode === 'stream' && error.incomplete === true) {
+					handleInterruption(error.code === 'overflow' ? 'overflow' : 'incomplete');
+					return;
+				}
 				errorMessage = String(error.message || 'Произошла ошибка');
 				sessionStatus = 'error';
 				if (errorTimer) clearTimeout(errorTimer);
@@ -168,10 +254,39 @@
 				errorMessage = 'Соединение потеряно';
 			};
 
+			client.onStreamClosed = () => {
+				if (audioMode === 'stream') handleInterruption('closed');
+			};
+
+			client.onBacklog = () => {
+				if (audioMode === 'stream') handleInterruption('backlog');
+			};
+
 			await client.connect(token);
 			// Live-режим: транскрипция без генерации подсказок
-			client.sendConfig('meeting', '', false);
+			let mode: 'legacy' | 'stream' = 'legacy';
+			try {
+				const negotiated = await client.startSession('meeting', '', false, !forceLegacy);
+				mode = negotiated.kind;
+				if (negotiated.kind === 'stream') maxPacketSamples = negotiated.params.maxPacketSamples;
+			} catch (err) {
+				client.disconnect();
+				sessionStatus = 'error';
+				if (err instanceof LiveNegotiationError && err.code === 'stream_unavailable') {
+					streamRefused = true;
+					errorMessage = 'Потоковый режим недоступен: сервер перегружен или не готов. Можно начать обычную сессию — текст будет появляться с задержкой.';
+				} else {
+					errorMessage = 'Не удалось подключиться';
+				}
+				return;
+			}
 
+			// v1 stays append-only across sessions (HEAD behaviour); only a v2
+			// session starts from a clean state.
+			if (mode === 'stream') stream = initialStreamState();
+			audioMode = mode;
+			streamRefused = false;
+			stopQueued = false;
 			wsClient = client;
 			sessionActive = true;
 			recordingPaused = false;
@@ -186,11 +301,20 @@
 		}
 	}
 
-	function stopSession(): void {
+	async function stopSession(): Promise<void> {
+		if (audioMode === 'stream' && sessionActive && wsClient) {
+		// A barrier in flight owns the socket: run the stop right after it.
+			if (pendingDrain !== 'none') {
+				if (pendingDrain !== 'stop') stopQueued = true;
+				return;
+			}
+			if (!(await barrier('stop'))) return;
+		}
 		if (wsClient) {
 			wsClient.disconnect();
 			wsClient = null;
 		}
+		capture?.halt();
 		if (sessionTimer) {
 			clearInterval(sessionTimer);
 			sessionTimer = undefined;
@@ -198,6 +322,7 @@
 		sessionActive = false;
 		wsConnected = false;
 		recordingPaused = false;
+		pendingDrain = 'none';
 		sessionStatus = 'idle';
 		errorMessage = '';
 		if (errorTimer) clearTimeout(errorTimer);
@@ -205,9 +330,9 @@
 
 	function toggleSession(): void {
 		if (sessionActive) {
-			stopSession();
+			void stopSession();
 		} else {
-			startSession();
+			void startSession();
 		}
 	}
 
@@ -217,14 +342,87 @@
 		}
 	}
 
+	function handlePcmPacket(source: 'mic' | 'tab', samples: Int16Array): void {
+		if (wsClient && !recordingPaused) {
+			wsClient.sendPcmPacket(source, samples);
+		}
+	}
+
+	async function togglePause(): Promise<void> {
+		if (audioMode !== 'stream' || !sessionActive) {
+			recordingPaused = !recordingPaused;
+			return;
+		}
+		if (busy) return;
+		if (!recordingPaused) {
+			if (await barrier('pause')) recordingPaused = true;
+			if (stopQueued && sessionActive) {
+				stopQueued = false;
+				void stopSession();
+			}
+			return;
+		}
+		pendingDrain = 'resume';
+		try {
+			await wsClient?.control('resume');
+			wsClient?.beginEpoch();
+			capture?.resumeCapture();
+			recordingPaused = false;
+		} catch (err) {
+			const code = err instanceof LiveNegotiationError ? err.code : '';
+			handleInterruption(code === 'timeout' ? 'timeout' : 'incomplete');
+		} finally {
+			pendingDrain = 'none';
+		}
+		if (stopQueued && sessionActive) {
+			stopQueued = false;
+			void stopSession();
+		}
+	}
+
+	/** v2: the capture card stopped locally; `complete` is false when its tail was lost. */
+	function handleCaptureStopped(complete: boolean): void {
+		if (!complete) {
+			handleInterruption('incomplete');
+			return;
+		}
+		if (audioMode === 'stream' && sessionActive && !recordingPaused) {
+			void barrier('pause').then(async (ok) => {
+				if (ok) recordingPaused = true;
+				if (stopQueued && sessionActive) {
+					stopQueued = false;
+					await stopSession();
+				}
+			});
+		}
+	}
+
+	/** v2: no audio may flow before the server's `resumed` ack. */
+	async function gateCaptureStart(): Promise<void> {
+		if (audioMode === 'stream' && sessionActive && recordingPaused && !busy) {
+			pendingDrain = 'resume';
+			try {
+				await wsClient?.control('resume');
+				wsClient?.beginEpoch();
+				recordingPaused = false;
+			} catch (err) {
+				const code = err instanceof LiveNegotiationError ? err.code : '';
+				handleInterruption(code === 'timeout' ? 'timeout' : 'incomplete');
+				throw err;
+			} finally {
+				pendingDrain = 'none';
+			}
+		}
+	}
+
 	function handleKeydown(e: KeyboardEvent): void {
 		if (e.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
 		if (e.code === 'Space' && sessionActive) {
 			e.preventDefault();
-			togglePause();
+			void togglePause();
 		} else if (e.code === 'Escape' && sessionActive && !recordingPaused) {
 			e.preventDefault();
-			stopSession();
+			void stopSession();
 		}
 	}
 
@@ -256,6 +454,11 @@
 						Ошибка
 					{/if}
 				</span>
+				{#if audioMode === 'stream' && sessionActive}
+					<span class="status-badge stream-badge" title="Аудио передаётся непрерывным потоком; черновик виден до подтверждения">
+						⚡ Поток
+					</span>
+				{/if}
 				{#if backpressureActive}
 					<span
 						class="status-badge bp-badge"
@@ -268,16 +471,33 @@
 					<span class="status-badge" class:paused={recordingPaused}>⏱ {formatSessionDuration(sessionSeconds)}</span>
 					<span class="status-badge">💬 {transcriptSegments.length}</span>
 					<span class="status-badge">📝 {totalWords} слов · {wordsPerMinute} сл/мин</span>
-					<button class="btn btn-secondary btn-pause" onclick={togglePause} title="Space">
-						{recordingPaused ? '▶ Продолжить' : '⏸ Пауза'}
+					<button
+						class="btn btn-secondary btn-pause"
+						onclick={() => void togglePause()}
+						title="Space"
+						disabled={busy}
+						data-testid="live-pause"
+					>
+						{#if pendingDrain === 'pause'}
+							⏳ Пауза…
+						{:else if pendingDrain === 'resume'}
+							⏳ Продолжение…
+						{:else if recordingPaused}
+							▶ Продолжить
+						{:else}
+							⏸ Пауза
+						{/if}
 					</button>
 				{/if}
 				<button
 					class="btn btn-primary session-btn"
 					onclick={toggleSession}
-					disabled={sessionStatus === 'connecting'}
+					disabled={sessionStatus === 'connecting' || busy}
+					data-testid="live-session"
 				>
-					{#if sessionActive}
+					{#if pendingDrain === 'stop'}
+						Завершение…
+					{:else if sessionActive}
 						Остановить
 					{:else}
 						Начать сессию
@@ -288,11 +508,27 @@
 	</header>
 
 	{#if errorMessage}
-		<div class="error-banner">{errorMessage}</div>
+		<div class="error-banner live-banner" role="alert" data-testid="live-banner">
+			<span>{errorMessage}</span>
+			{#if streamRefused}
+				<button class="btn btn-secondary btn-sm" onclick={() => void startSession(true)} data-testid="live-legacy-session">
+					Начать обычную сессию
+				</button>
+			{/if}
+		</div>
 	{/if}
 
 	{#if sessionActive}
-		<LiveAudioCapture onchunk={handleAudioChunk} />
+		<LiveAudioCapture
+			bind:this={capture}
+			mode={audioMode}
+			{maxPacketSamples}
+			paused={recordingPaused}
+			onchunk={handleAudioChunk}
+			onpacket={handlePcmPacket}
+			onstart={gateCaptureStart}
+			onstop={handleCaptureStopped}
+		/>
 	{/if}
 
 	<div class="session-content">
@@ -307,8 +543,9 @@
 						<button
 							class="btn btn-secondary btn-sm"
 							onclick={saveTranscript}
-							disabled={saveState === 'saving' || saveState === 'saved'}
-							title="Сохранить текст в Расшифровки (аудио не сохраняется)"
+							disabled={saveState === 'saving' || saveState === 'saved' || !canSave}
+							title={incomplete ? 'Сохранить неполный текст (только подтверждённые фрагменты)' : 'Сохранить текст в Расшифровки (аудио не сохраняется)'}
+							data-testid="live-save"
 						>
 							{saveState === 'saving' ? 'Сохранение…' : saveState === 'saved' ? '✓ Сохранено' : saveState === 'error' ? '✗ Ошибка' : '💾 В Расшифровки'}
 						</button>
@@ -317,18 +554,43 @@
 			</div>
 			<SpeakingStatsBar segments={transcriptSegments} />
 			<div class="column-body" bind:this={transcriptContainer}>
-				{#if transcriptSegments.length === 0}
+				{#if transcriptSegments.length > 0}
+					<TranscriptView segments={transcriptSegments}>
+						{#if hasPreview}
+							{@render previewList()}
+						{/if}
+					</TranscriptView>
+				{:else if hasPreview}
+					<div class="transcript-view">
+						{@render previewList()}
+					</div>
+				{:else}
 					<div class="empty-state">
 						<span class="empty-icon">🎤</span>
 						<p>Начните запись, чтобы увидеть транскрипцию</p>
 					</div>
-				{:else}
-					<TranscriptView segments={transcriptSegments} />
 				{/if}
 			</div>
 		</section>
 	</div>
 </div>
+
+{#snippet previewList()}
+	<ul class="preview-list" aria-live="polite" data-testid="live-preview">
+		{#if previewLines[1]}
+			<li class="preview-line" data-source="1">
+				<span class="speaker-badge" style="background-color: #4285F4">Вы</span>
+				<span class="preview-text">{previewLines[1]}</span>
+			</li>
+		{/if}
+		{#if previewLines[2]}
+			<li class="preview-line" data-source="2">
+				<span class="speaker-badge" style="background-color: #EA4335">Оппонент</span>
+				<span class="preview-text">{previewLines[2]}</span>
+			</li>
+		{/if}
+	</ul>
+{/snippet}
 
 <style>
 	.live-mode-page {
@@ -403,6 +665,12 @@
 		border-color: var(--color-error-border);
 	}
 
+	.stream-badge {
+		background: rgba(33, 150, 243, 0.1);
+		color: #1a73e8;
+		border-color: #1a73e8;
+	}
+
 	.bp-badge {
 		background: rgba(234, 179, 8, 0.1);
 		color: #b45309;
@@ -417,6 +685,14 @@
 		border-radius: var(--radius);
 		font-size: 0.875rem;
 		line-height: 1.5;
+	}
+
+	.live-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+		flex-wrap: wrap;
 	}
 
 	.session-btn {
@@ -491,6 +767,69 @@
 		flex: 1;
 		overflow-y: auto;
 		min-height: 0;
+	}
+
+	/* ── Preview draft (nonpersistent, never saved) ── */
+
+	.transcript-view {
+		height: 100%;
+		display: flex;
+		flex-direction: column;
+		background-color: var(--color-card);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius);
+		overflow: hidden;
+	}
+
+	.preview-list {
+		list-style: none;
+		margin: 0;
+		padding: 0.25rem 0;
+		border-top: 1px dashed var(--color-border);
+	}
+
+	.preview-line {
+		display: flex;
+		align-items: flex-start;
+		gap: 10px;
+		padding: 8px 16px;
+	}
+
+	.preview-line .speaker-badge {
+		flex-shrink: 0;
+		display: inline-flex;
+		align-items: center;
+		padding: 2px 10px;
+		border-radius: 999px;
+		color: #ffffff;
+		font-size: 0.75rem;
+		font-weight: 600;
+		white-space: nowrap;
+		line-height: 1.5;
+		opacity: 0.75;
+	}
+
+	.preview-text {
+		flex: 1;
+		color: var(--color-muted);
+		font-size: 0.875rem;
+		line-height: 1.5;
+		word-break: break-word;
+		font-style: italic;
+	}
+
+	.preview-text::after {
+		content: '▍';
+		margin-left: 2px;
+		font-style: normal;
+		color: var(--color-cta);
+		animation: caret 1s steps(2, start) infinite;
+	}
+
+	@keyframes caret {
+		to {
+			visibility: hidden;
+		}
 	}
 
 	/* ── Empty state ── */
