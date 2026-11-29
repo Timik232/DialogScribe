@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { authStore } from '$lib/stores/auth';
 	import { fetchApi } from '$lib/services/api';
+	import { formatDateOnly } from '$lib/services/dates';
 	import { goto } from '$app/navigation';
 
 	interface UsageSummary {
@@ -275,7 +276,7 @@
 								{/if}
 							</td>
 							<td class="date-cell">
-								{user.created_at ? new Date(user.created_at).toLocaleDateString('ru-RU') : '—'}
+								{user.created_at ? formatDateOnly(user.created_at) : '—'}
 							</td>
 							<td>
 								{#each user.usage_summary as stat}

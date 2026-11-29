@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatDateTime, parseServerDate } from '$lib/services/dates';
 	import { fetchApi } from '$lib/services/api';
 	import { onMount } from 'svelte';
 
@@ -127,9 +128,7 @@
 	}
 
 	function formatDate(dateStr: string): string {
-		const d = new Date(dateStr);
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+		return formatDateTime(dateStr);
 	}
 
 	async function openDetail(id: string) {
@@ -216,15 +215,14 @@
 
 	function formatShareExpiry(dateStr: string | null): string {
 		if (!dateStr) return 'бессрочно';
-		const d = new Date(dateStr);
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `до ${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+		return `до ${formatDateTime(dateStr)}`;
 	}
 
 	function shareIsActive(detail: TranscriptionDetail): boolean {
 		if (!detail.share_id || detail.share_revoked_at) return false;
 		if (!detail.share_expires_at) return true;
-		return new Date(detail.share_expires_at).getTime() > Date.now();
+		const expiresAt = parseServerDate(detail.share_expires_at);
+		return !expiresAt || expiresAt.getTime() > Date.now();
 	}
 
 	async function applyShareExpiry() {
@@ -443,6 +441,12 @@
 					<h2>Расшифровка</h2>
 					<button class="close-btn" onclick={closeDetail}>✕</button>
 				</div>
+				<p class="overlay-dates">
+					Сохранено: {formatDateTime(selectedDetail.created_at)}
+					{#if selectedDetail.updated_at && formatDateTime(selectedDetail.updated_at) !== formatDateTime(selectedDetail.created_at)}
+						· Изменено: {formatDateTime(selectedDetail.updated_at)}
+					{/if}
+				</p>
 
 				<div class="field">
 					<label>Название</label>
@@ -964,5 +968,10 @@
 		border-radius: var(--radius-md, var(--radius-sm));
 		font-size: 0.875rem;
 		z-index: 2000;
+	}
+	.overlay-dates {
+		margin: 0 0 0.75rem;
+		font-size: 0.85rem;
+		color: var(--color-muted);
 	}
 </style>
