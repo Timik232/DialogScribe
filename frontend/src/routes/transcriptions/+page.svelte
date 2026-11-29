@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatDateTime, parseServerDate } from '$lib/services/dates';
 	import { fetchApi } from '$lib/services/api';
 	import { onMount } from 'svelte';
 
@@ -126,12 +127,6 @@
 		return `${m}:${s.toString().padStart(2, '0')}`;
 	}
 
-	function formatDate(dateStr: string): string {
-		const d = new Date(dateStr);
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-	}
-
 	async function openDetail(id: string) {
 		selectedId = id;
 		stopAnalysisPolling();
@@ -159,12 +154,14 @@
 		if (!selectedDetail || saving) return;
 		saving = true;
 		try {
-			await fetchApi('PUT', `/api/saved-transcriptions/${selectedDetail.id}`, {
+			const saved = (await fetchApi('PUT', `/api/saved-transcriptions/${selectedDetail.id}`, {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ title: editTitle, full_text: editText })
-			});
+			})) as Partial<TranscriptionDetail>;
 			selectedDetail.title = editTitle;
 			selectedDetail.full_text = editText;
+			// the server owns updated_at (it is "now" on its clock) — show that, not a guess
+			if (saved.updated_at) selectedDetail.updated_at = saved.updated_at;
 			showToast('Сохранено');
 			const idx = transcriptions.findIndex((t) => t.id === selectedDetail!.id);
 			if (idx !== -1) transcriptions[idx].title = editTitle;
@@ -216,15 +213,16 @@
 
 	function formatShareExpiry(dateStr: string | null): string {
 		if (!dateStr) return 'бессрочно';
-		const d = new Date(dateStr);
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `до ${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+		return `до ${formatDateTime(dateStr)}`;
 	}
 
 	function shareIsActive(detail: TranscriptionDetail): boolean {
 		if (!detail.share_id || detail.share_revoked_at) return false;
 		if (!detail.share_expires_at) return true;
-		return new Date(detail.share_expires_at).getTime() > Date.now();
+		const expiresAt = parseServerDate(detail.share_expires_at);
+		// Fail closed like master did (NaN > now): an expiry the server enforces must not look
+		// active here because the browser could not parse it.
+		return expiresAt !== null && expiresAt.getTime() > Date.now();
 	}
 
 	async function applyShareExpiry() {
@@ -416,7 +414,7 @@
 				<div class="card transcription-card" onclick={() => openDetail(item.id)} role="button" tabindex="0">
 					<h3 class="card-title">{item.title}</h3>
 					<div class="card-meta">
-						<span class="badge">{formatDate(item.created_at)}</span>
+						<span class="badge">{formatDateTime(item.created_at)}</span>
 						<span class="badge">{formatDuration(item.duration)}</span>
 						<span class="badge">{item.language}</span>
 					</div>
@@ -443,6 +441,12 @@
 					<h2>Расшифровка</h2>
 					<button class="close-btn" onclick={closeDetail}>✕</button>
 				</div>
+				<p class="overlay-dates">
+					Сохранено: {formatDateTime(selectedDetail.created_at)}
+					{#if selectedDetail.updated_at && formatDateTime(selectedDetail.updated_at) !== formatDateTime(selectedDetail.created_at)}
+						· Изменено: {formatDateTime(selectedDetail.updated_at)}
+					{/if}
+				</p>
 
 				<div class="field">
 					<label>Название</label>
@@ -964,5 +968,10 @@
 		border-radius: var(--radius-md, var(--radius-sm));
 		font-size: 0.875rem;
 		z-index: 2000;
+	}
+	.overlay-dates {
+		margin: 0 0 0.75rem;
+		font-size: 0.85rem;
+		color: var(--color-muted);
 	}
 </style>

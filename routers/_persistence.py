@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gigaam_transcriber.clock import local_timestamp
 from gigaam_transcriber.models import SavedTranscription
 from gigaam_transcriber.titles import generate_title
 
@@ -31,11 +31,10 @@ _ORIGIN_LABELS = {
 
 
 def _default_title(origin: str, duration: float, filename: str | None) -> str:
-    now = datetime.utcnow()
     label = _ORIGIN_LABELS.get(origin, _ORIGIN_LABELS["upload"])
     total = int(duration or 0)
     mins, secs = total // 60, total % 60
-    base = now.strftime("%d.%m.%Y %H:%M")
+    base = local_timestamp()
     if filename:
         stem = str(filename).rsplit(".", 1)[0][:80]
         return f"{stem} — {base}"

@@ -2,17 +2,18 @@ import asyncio
 import json
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
-
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, field_validator
-from sqlalchemy import select, func as sa_func
+from sqlalchemy import func as sa_func
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.auth import get_current_user
+from gigaam_transcriber.clock import local_timestamp
 from gigaam_transcriber.database import get_db
 from gigaam_transcriber.insights import extract_action_items, generate_suggested_steps
 from gigaam_transcriber.limits import check_limit
@@ -21,7 +22,6 @@ from gigaam_transcriber.models import SavedTranscription, User
 from gigaam_transcriber.summarizer import LLMClient, generate_summary
 from gigaam_transcriber.titles import generate_title
 from gigaam_transcriber.usage import track_usage
-
 from routers._helpers import api_error, logger
 from routers.correlation import get_correlation_id
 
@@ -203,10 +203,9 @@ def _to_list_item(t: SavedTranscription) -> dict[str, Any]:
 
 
 def _generate_default_title(duration: float) -> str:
-    now = datetime.utcnow()
     mins = int(duration) // 60
     secs = int(duration) % 60
-    return f"{now.strftime('%d.%m.%Y %H:%M')} — {mins}m {secs}s"
+    return f"{local_timestamp()} — {mins}m {secs}s"
 
 
 # ── CRUD endpoints ───────────────────────────────────────────────────

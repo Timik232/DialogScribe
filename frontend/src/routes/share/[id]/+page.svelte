@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/stores';
 	import { get } from 'svelte/store';
+	import { formatDateTime } from '$lib/services/dates';
 
 	interface Segment {
 		text: string;
@@ -53,12 +54,6 @@
 		return `${m}:${s.toString().padStart(2, '0')}`;
 	}
 
-	function formatDate(dateStr: string): string {
-		const d = new Date(dateStr);
-		const pad = (n: number) => String(n).padStart(2, '0');
-		return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-	}
-
 	function formatSegTime(s: number): string {
 		const m = Math.floor(s / 60);
 		const sec = Math.floor(s % 60);
@@ -84,7 +79,7 @@
 			<div class="meta">
 				<span class="badge">{formatDuration(data.duration)}</span>
 				<span class="badge">{data.language}</span>
-				<span class="badge">{formatDate(data.created_at)}</span>
+				<span class="badge">{formatDateTime(data.created_at)}</span>
 			</div>
 
 			<div class="full-text">
