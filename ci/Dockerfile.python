@@ -12,10 +12,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
-# Only the dependency manifests go before the pip layer: a COPY of the sources here
-# invalidated it on every commit, so each build re-resolved and re-downloaded the whole
-# dev set (about 4 of the job's 7.5 minutes). The sources are copied after it.
-COPY requirements.dev.txt pyproject.toml README.md ./
+# Only the dependency manifest is the pip layer's key: a COPY of the sources here invalidated
+# it on every commit, and so did pyproject.toml and README.md, which change without the
+# dependency set changing (a README edit re-triggered a 466-s cold pip). Sources are copied
+# after the layer.
+COPY requirements.dev.txt ./
 # Package index used inside the image build. Defaults to the LAN devpi mirror so builds reuse its
 # wheel cache; the pipeline's PIP_INDEX_URL never reaches `docker build` without an explicit ARG.
 # Outside the LAN pass --build-arg PIP_INDEX_URL=https://pypi.org/simple
