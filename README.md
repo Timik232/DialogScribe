@@ -162,6 +162,11 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `ADMIN_PASSWORD` | Пароль администратора | — |
 | `SMTP_HOST` | SMTP-сервер для email | `smtp.mail.ru` |
 | `SMTP_PORT` | Порт SMTP | `465` |
+| `LIVE_ASR_MODE` | `window` или `stream`; `stream` включает опциональный потоковый протокол при доступном sidecar | `window` |
+| `LIVE_ASR_ENDPOINT` | Адрес sidecar для потокового распознавания | `ws://live-asr:8080` |
+| `LIVE_ASR_CANARY_USER_ID` | Пусто — все пользователи; иначе только указанный id | пусто |
+
+Описание Live-потока и его ограничений: `docs/design/live-streaming.md`; контракт и настройка sidecar: `services/live-asr/README.md`.
 
 ## Структура проекта
 
