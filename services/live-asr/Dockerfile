@@ -13,8 +13,10 @@ COPY services/live-asr/requirements.txt .
 # pip ignores a plain-HTTP index unless its host is trusted, hence the second ARG.
 ARG PIP_INDEX_URL=http://192.168.1.48:3141/root/pypi/+simple/
 ARG PIP_TRUSTED_HOST=192.168.1.48
+# devpi serves a not-yet-mirrored wheel only after mirroring it in full (up to ~20 min for the large CUDA wheels at ~1 MB/s); pip's defaults (15 s x 5) would abort a cold download.
 RUN pip install --no-cache-dir --prefix=/install \
     --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+    --timeout 1800 --retries 3 \
     --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
 FROM python:3.12-slim

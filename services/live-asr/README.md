@@ -72,6 +72,14 @@ docker build -f services/live-asr/Dockerfile -t live-asr:cpu .
 docker run --rm -p 8080:8080 -v ~/.cache/gigaam:/models/gigaam:ro live-asr:cpu
 ```
 
+The image installs its Python packages through the LAN devpi mirror by default
+(`ARG PIP_INDEX_URL` in the Dockerfile), so the build above works as is in the
+LAN. Outside the LAN pass the public index:
+
+```sh
+docker build -f services/live-asr/Dockerfile --build-arg PIP_INDEX_URL=https://pypi.org/simple -t live-asr:cpu .
+```
+
 ## GPU variant (unverified until built by Jenkins)
 
 `Dockerfile.gpu` is the Arch staging image: the same application code, non-root
@@ -84,12 +92,14 @@ built: nothing in this section is verified until Jenkins builds it and the
 digest is pinned through a reviewed PR.
 
 - Build: Jenkins `image-builder` only, never a workstation or Arch
-  `docker build`/`docker push`. The job currently builds the repository-root
-  `Dockerfile` and has no parameter for selecting another Dockerfile, so this
-  file needs either such a job parameter or a dedicated job before it can be
-  built at all (release-owner decision). Target: `IMAGE=dialogscribe-live-asr`,
-  `GIT_REF=ci-<sha8>` on the release commit, `TAG=<sha8>`, pushing
-  `192.168.1.47:7002/dialogscribe-live-asr:<sha8>`.
+  `docker build`/`docker push`; the job needs no change. Both `CONTEXT` and
+  `DOCKERFILE` are resolved relative to the source root, and this Dockerfile
+  needs the repository root as its context, so: `SOURCE=git`,
+  `GIT_URL=https://github.com/Timik232/DialogScribe.git`,
+  `GIT_REF=ci-<sha8>` (annotated tag on the release commit), `CONTEXT=.`,
+  `DOCKERFILE=services/live-asr/Dockerfile.gpu`,
+  `IMAGE=dialogscribe-live-asr`, `TAG=gpu-<sha8>`, pushing
+  `192.168.1.47:7002/dialogscribe-live-asr:gpu-<sha8>`.
 - Pin: set the pushed digest in the Arch `.env` as
   `LIVE_ASR_IMAGE=192.168.1.47:7002/dialogscribe-live-asr@sha256:<digest>`
   (never a tag), then start with the `live-asr` Compose profile.
