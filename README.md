@@ -102,6 +102,19 @@ docker compose up -d
 docker compose -f docker-compose.dev.yaml up -d --build
 ```
 
+**Индекс Python-пакетов в Docker-сборках:** по умолчанию зависимости ставятся через LAN-зеркало devpi (build-arg `PIP_INDEX_URL` во всех Dockerfile), поэтому обычные команды выше работают в LAN. Вне LAN передайте публичный индекс отдельным шагом `build` (у `up --build` нет `--build-arg`):
+
+```bash
+docker compose build --build-arg PIP_INDEX_URL=https://pypi.org/simple
+docker compose up -d
+
+# dev-режим
+docker compose -f docker-compose.dev.yaml build --build-arg PIP_INDEX_URL=https://pypi.org/simple
+docker compose -f docker-compose.dev.yaml up -d
+```
+
+Production-образы собирает только Jenkins.
+
 Для запуска тестов (900+ тестов, не требуют GPU/HF-токен):
 
 ```bash
