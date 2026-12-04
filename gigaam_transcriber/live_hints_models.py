@@ -185,6 +185,10 @@ class PreviewMessage(BaseModel):
     source: int
     epoch: int
     words: list[SourceWord]
+    # pause-commit mode: ``words`` re-reads the source's whole pending buffer, so the client
+    # replaces that source's previous draft (and forgets its word numbers) instead of appending;
+    # an empty ``words`` list withdraws the draft.
+    replace: bool = False
 
 
 class StreamTranscriptMessage(TranscriptMessage):

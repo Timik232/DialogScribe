@@ -66,11 +66,19 @@ services:
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
       # Live streaming opt-in (plan task 6). window = legacy v1 path only, the
       # sidecar is never contacted and v2 is never advertised. stream = advertise
-      # pcm_stream_v2; set LIVE_ASR_CANARY_USER_ID to limit it to one user until
-      # the real-traffic go. Not secrets: plain host/.env variables.
+      # pcm_stream_v2 through the sidecar; pauses = the same pcm_stream_v2 contract
+      # without the sidecar (drafts and pause commits on the regular ASR provider,
+      # see docs/design/live-pause-commit.md). Set LIVE_ASR_CANARY_USER_ID to limit
+      # v2 to one user until the real-traffic go. Not secrets: plain host/.env
+      # variables.
       - LIVE_ASR_MODE=${LIVE_ASR_MODE:-window}
       - LIVE_ASR_ENDPOINT=${LIVE_ASR_ENDPOINT:-ws://live-asr:8080}
       - LIVE_ASR_CANARY_USER_ID=${LIVE_ASR_CANARY_USER_ID:-}
+      - LIVE_ASR_PREVIEW_INTERVAL=${LIVE_ASR_PREVIEW_INTERVAL:-1.0}
+      - LIVE_ASR_MIN_PAUSE_MS=${LIVE_ASR_MIN_PAUSE_MS:-500}
+      - LIVE_ASR_MIN_SEGMENT_MS=${LIVE_ASR_MIN_SEGMENT_MS:-2000}
+      - LIVE_ASR_MAX_SEGMENT_MS=${LIVE_ASR_MAX_SEGMENT_MS:-8000}
+      - LIVE_ASR_MIN_RANGE_DB=${LIVE_ASR_MIN_RANGE_DB:-20}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health'); print('healthy')"]
       interval: 30s

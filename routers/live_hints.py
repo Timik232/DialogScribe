@@ -32,11 +32,13 @@ from gigaam_transcriber.live_hints_service import (
 from gigaam_transcriber.live_stream_client import (
     AUDIO_PROTOCOL,
     CLOSE_STREAM_UNAVAILABLE,
+    MODE_PAUSES,
     TEARDOWN_MESSAGE,
     SidecarSettings,
     reap,
     sidecar_ready,
 )
+from gigaam_transcriber.live_pause_session import PauseCommitSession
 from gigaam_transcriber.live_stream_session import LiveStreamSession
 from gigaam_transcriber.llm_cascade import LLMCascade
 from gigaam_transcriber.meeting_brief_models import BriefUpdateMessage
@@ -568,9 +570,8 @@ class _LiveHintsSession:
             )
             return
 
-        if self._stream is None and not (
-            eligible and await sidecar_ready(self._sidecar.endpoint)
-        ):
+        pauses = self._sidecar.mode == MODE_PAUSES
+        if self._stream is None and not (eligible and (pauses or await sidecar_ready(self._sidecar.endpoint))):
             await self._end_stream(
                 ErrorMessage(
                     code="stream_unavailable",
@@ -581,15 +582,26 @@ class _LiveHintsSession:
             return
 
         if self._stream is None:
-            stream = LiveStreamSession(
-                self._sidecar.endpoint,
-                tags,
-                emit=self._channel.emit,
-                send=self._channel.send,
-                on_commit=self._commit_stream_segment,
-                on_failure=self._stream_failed,
-                max_total_bytes=self._frames.limits.max_total_bytes if self._frames is not None else None,
-            )
+            if pauses:
+                # No sidecar: drafts and commits are decoded by the regular ASR provider.
+                stream = PauseCommitSession(
+                    tags,
+                    self._adapter.transcribe_wav,
+                    send=self._channel.send,
+                    on_commit=self._commit_stream_segment,
+                    on_failure=self._stream_failed,
+                    max_total_bytes=self._frames.limits.max_total_bytes if self._frames is not None else None,
+                )
+            else:
+                stream = LiveStreamSession(
+                    self._sidecar.endpoint,
+                    tags,
+                    emit=self._channel.emit,
+                    send=self._channel.send,
+                    on_commit=self._commit_stream_segment,
+                    on_failure=self._stream_failed,
+                    max_total_bytes=self._frames.limits.max_total_bytes if self._frames is not None else None,
+                )
             try:
                 await stream.start()
             except Exception as e:  # noqa: BLE001 - refused, timed out or any other fault: not available

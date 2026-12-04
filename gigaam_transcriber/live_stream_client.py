@@ -47,6 +47,7 @@ PING_FRAME = json.dumps({"type": "ping"})
 CLOSE_STREAM_UNAVAILABLE = 4420
 MODE_WINDOW = "window"
 MODE_STREAM = "stream"
+MODE_PAUSES = "pauses"
 
 OPEN_TIMEOUT_SECONDS = 5.0
 HEALTH_TIMEOUT_SECONDS = 2.0
@@ -74,15 +75,15 @@ class SidecarSettings:
     def from_env(cls) -> SidecarSettings:
         raw_mode = os.getenv("LIVE_ASR_MODE", MODE_WINDOW).strip().lower() or MODE_WINDOW
         return cls(
-            mode=raw_mode if raw_mode in (MODE_WINDOW, MODE_STREAM) else MODE_WINDOW,
+            mode=raw_mode if raw_mode in (MODE_WINDOW, MODE_STREAM, MODE_PAUSES) else MODE_WINDOW,
             endpoint=os.getenv("LIVE_ASR_ENDPOINT", "ws://live-asr:8080").strip()
             or "ws://live-asr:8080",
             canary_user_id=os.getenv("LIVE_ASR_CANARY_USER_ID", "").strip(),
         )
 
     def eligible(self, user_id: str) -> bool:
-        """Wire rule: ``stream`` mode only, and only the canary user when one is set."""
-        if self.mode != MODE_STREAM:
+        """Wire rule: ``stream``/``pauses`` modes only, and only the canary user when one is set."""
+        if self.mode not in (MODE_STREAM, MODE_PAUSES):
             return False
         return not self.canary_user_id or self.canary_user_id == user_id
 
