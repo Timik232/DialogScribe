@@ -324,15 +324,22 @@ class PauseCommitSession:
             if task is not current:
                 pending = await reap(task, cancel=False, pending=pending)
         if reporting is not None and reporting is not current:
-            # A failure's last word reaches the client before the channel is shut down.
+            # A failure's last word reaches the client before the channel is shut down. The report
+            # is waited for directly, not through with_timeout: a host cancelling this close a
+            # second time meanwhile gets its cancellation back as ``pending``, as from reap above.
+            # Raised here, it would leave aclose() and skip the router's own channel shutdown.
             try:
-                pending = await with_timeout(
-                    reap(reporting, cancel=False, pending=pending), REPORT_TIMEOUT_SECONDS
-                )
-            except TimeoutError:
-                logger.warning(
-                    "live pause failure report did not finish within %gs", REPORT_TIMEOUT_SECONDS
-                )
+                done, _ = await asyncio.wait({reporting}, timeout=REPORT_TIMEOUT_SECONDS)
+            except asyncio.CancelledError as exc:
+                pending = pending or exc
+            else:
+                if reporting not in done:
+                    logger.warning(
+                        "live pause failure report did not finish within %gs",
+                        REPORT_TIMEOUT_SECONDS,
+                    )
+                if reporting.done() and not reporting.cancelled():
+                    reporting.exception()  # retrieved: no "exception was never retrieved" later
         return pending
 
     # ── audio in ───────────────────────────────────────────────────────────────
@@ -443,7 +450,8 @@ class PauseCommitSession:
             source.inflight = None
 
     def _start_commit(self, source: _Source) -> None:
-        """Plan the next commit after a packet, again once the call it started is over."""
+        """Plan the next commit after a packet; nothing is re-planned until a packet arrives
+        after the call it started is over."""
         if source.inflight is None and not self._flushing:
             cut = self._plan_cut(source)
             if cut is not None:

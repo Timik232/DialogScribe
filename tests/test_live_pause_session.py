@@ -667,6 +667,130 @@ async def test_aclose_cancels_everything_without_a_report():
         assert loop_task.done() and harness.failures == []
 
 
+@pytest.mark.asyncio
+async def test_aclose_hands_back_a_repeated_host_cancellation_while_a_failure_report_is_pending():
+    """A host cancelled again while close waits for a failure's last word gets that cancellation
+    back as ``pending``: raised out of aclose(), it would skip the router's channel shutdown."""
+    gate = asyncio.Event()
+    seen: list[tuple] = []
+
+    async def on_failure(code, message):
+        seen.append((code, message))
+        await gate.wait()  # the client is slow to take the error
+
+    harness = Harness(decoder([]), **NO_DRAFTS)
+    harness.session._on_failure = on_failure
+    await harness.session.start()
+    try:
+        harness.session._fail("audio_gap", "probe")
+        reporting = harness.session._reporting
+        assert reporting is not None
+        await asyncio.sleep(0.02)  # the report is blocked on the client
+        closing = asyncio.create_task(harness.session.aclose())
+        await asyncio.sleep(0.02)  # ... and close is waiting for it
+        closing.cancel("host shutdown")
+        await asyncio.sleep(0.02)
+        assert not closing.cancelled(), "aclose() let the second cancellation escape"
+        assert isinstance(closing.result(), asyncio.CancelledError)
+        assert harness.session._reporting is None and not reporting.done()
+        await asyncio.wait({reporting}, timeout=0.01)  # only the gate releases it
+    finally:
+        gate.set()
+        await harness.session.aclose()
+    await asyncio.wait({reporting})  # the report the close had to leave running ends by itself
+    assert seen == [("audio_gap", "probe")] and reporting.done()
+
+
+@pytest.mark.asyncio
+async def test_pause_with_two_sources_settles_the_commit_and_discards_the_other_draft():
+    """With a commit of one source and a draft of the other in flight the barrier waits for both:
+    each source is committed exactly once and the draft being decoded is never shown."""
+    commit_gate, draft_gate = asyncio.Event(), asyncio.Event()
+    log: list[float] = []
+
+    async def transcribe(wav: bytes) -> str:
+        seconds = wav_seconds(wav)
+        log.append(seconds)
+        if len(log) == 1:
+            await draft_gate.wait()  # the tab's draft
+        if seconds >= 2.2:
+            await commit_gate.wait()  # the mic's commit
+        return f"{seconds:.2f}"
+
+    async with session_for(transcribe, tags=(1, 2)) as harness:
+        second = harness.session._sources[2]
+        for frame in harness.frames(1.0, speech(1.0, seed=3), tag=2):
+            second.next_preview_at = 0.0  # the draft tick falls on every packet
+            harness.session.accept("tab", frame)
+            await second.queue.join()
+        await wait_until(lambda: second.inflight is not None)  # the tab's draft is being decoded
+        await harness.push((2.75, speech(2.0) + hush(0.75)))
+        await wait_until(lambda: harness.source.inflight is not None)  # ... and the mic's commit
+        harness.session.submit("pause")
+        await asyncio.sleep(0.02)  # the barrier is now waiting behind both calls
+        commit_gate.set()
+        draft_gate.set()
+        barrier = harness.session._latest
+        assert barrier is not None
+        await asyncio.gather(barrier, return_exceptions=True)
+        assert sorted(harness.commits) == [(1, "2.25", 0.0, 2.25, -1), (2, "1.00", 0.0, 1.0, -1)]
+        assert harness.of_type("preview") == [] and harness.sent[-1]["type"] == "paused"
+        assert harness.failures == [] and log == [0.5, 2.25, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_a_barrier_that_outlives_its_budget_fails_the_session_and_leaks_nothing(monkeypatch):
+    """The barrier's budget bounds the client's wait: a provider call that outlives it ends the
+    session with provider_error, its late result is dropped and no task is left behind."""
+    monkeypatch.setattr(module, "BARRIER_TIMEOUT_SECONDS", 0.3)
+
+    async def transcribe(wav: bytes) -> str:
+        await asyncio.sleep(1.0)  # well past the barrier's budget
+        return f"{wav_seconds(wav):.2f}"
+
+    async with quiet_session(transcribe) as harness:
+        await harness.push((2.75, speech(2.0) + hush(0.75)))
+        harness.session.submit("pause")
+        await wait_until(lambda: harness.failures, seconds=3.0)
+        assert harness.failures == [("provider_error", "pause barrier timed out after 0.3s")]
+        assert harness.session._flushing is False and not harness.session.accepting_audio
+        await asyncio.sleep(1.0)  # the decode the barrier gave up on returns to a closed session
+        assert harness.commits == [] and harness.source.inflight is None
+        assert [
+            task for task in asyncio.all_tasks() if task.get_name().startswith("lh-pause")
+        ] == []
+
+
+@pytest.mark.asyncio
+async def test_aclose_during_a_flush_decode_cancels_the_decode_and_never_commits():
+    """A disconnect while a barrier's flush is decoding returns at once: the decode (the barrier's
+    own, so no call is in flight) is cancelled, nothing is committed into the closed session and
+    no barrier task is left behind."""
+    gate = asyncio.Event()
+    calls = 0
+
+    async def transcribe(wav: bytes) -> str:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            await gate.wait()  # only the flush's decode waits
+        return f"{wav_seconds(wav):.2f}"
+
+    async with quiet_session(transcribe) as harness:
+        await harness.push((3.5, speech(2.0) + hush(0.5) + speech(1.0, seed=3)))
+        assert harness.commits == [(1, "2.25", 0.0, 2.25, -1)] and harness.source.inflight is None
+        harness.session.submit("pause")
+        await wait_until(lambda: harness.session._flushing and calls == 2)  # the flush is decoding
+        barrier = harness.session._latest
+        assert barrier is not None and harness.source.inflight is None
+        pending = asyncio.CancelledError()
+        assert await harness.session.aclose(pending) is pending
+        await asyncio.sleep(0.05)
+        assert barrier.done() and harness.session._flushing is False
+        assert harness.commits == [(1, "2.25", 0.0, 2.25, -1)] and harness.failures == []
+        gate.set()
+
+
 # ── through the WebSocket, with no sidecar at all ─────────────────────────────
 
 
