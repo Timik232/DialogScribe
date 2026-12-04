@@ -497,10 +497,10 @@ async def test_pause_during_a_commit_decode_commits_the_piece_once():
     async with quiet_session(transcribe) as harness:
         feeding = asyncio.create_task(harness.push((2.75, speech(2.0) + hush(0.75))))
         await wait_until(lambda: harness.source.inflight is not None)  # the commit is being decoded
+        await feeding  # the client stops sending before it pauses; the decode is still gated
         harness.session.submit("pause")
         await asyncio.sleep(0.02)  # ... and the barrier is now waiting behind it
         gate.set()
-        await feeding
         await asyncio.gather(harness.session._latest, return_exceptions=True)
         assert harness.commits == [(1, "2.25", 0.0, 2.25, -1)]
         assert [message["type"] for message in harness.sent] == ["paused"]
@@ -511,8 +511,11 @@ async def test_pause_during_a_commit_decode_commits_the_piece_once():
 async def test_a_draft_being_decoded_when_pause_arrives_is_not_shown():
     """No draft may reach the client once its audio was committed without any draft being shown."""
     gate = asyncio.Event()
+    calls = 0
 
     async def transcribe(wav: bytes) -> str:
+        nonlocal calls
+        calls += 1
         await gate.wait()
         return f"{wav_seconds(wav):.2f}"
 
@@ -520,9 +523,12 @@ async def test_a_draft_being_decoded_when_pause_arrives_is_not_shown():
         await harness.push((2.0, speech(2.0)))
         await wait_until(lambda: harness.source.inflight is not None)  # a draft is being decoded
         harness.session.submit("pause")
-        await asyncio.sleep(0.02)
+        barrier = harness.session._latest
+        assert barrier is not None
+        await asyncio.sleep(0.05)
+        assert not barrier.done() and calls == 1, "the barrier flushed behind the draft's back"
         gate.set()
-        await asyncio.gather(harness.session._latest, return_exceptions=True)
+        await asyncio.gather(barrier, return_exceptions=True)
         assert harness.of_type("preview") == []
         assert harness.commits == [(1, "2.00", 0.0, 2.0, -1)]
         assert [message["type"] for message in harness.sent] == ["paused"]
@@ -693,7 +699,8 @@ async def test_aclose_hands_back_a_repeated_host_cancellation_while_a_failure_re
         assert not closing.cancelled(), "aclose() let the second cancellation escape"
         assert isinstance(closing.result(), asyncio.CancelledError)
         assert harness.session._reporting is None and not reporting.done()
-        await asyncio.wait({reporting}, timeout=0.01)  # only the gate releases it
+        _, still_pending = await asyncio.wait({reporting}, timeout=0.01)
+        assert reporting in still_pending  # only the gate releases it
     finally:
         gate.set()
         await harness.session.aclose()
@@ -728,10 +735,12 @@ async def test_pause_with_two_sources_settles_the_commit_and_discards_the_other_
         await wait_until(lambda: harness.source.inflight is not None)  # ... and the mic's commit
         harness.session.submit("pause")
         await asyncio.sleep(0.02)  # the barrier is now waiting behind both calls
-        commit_gate.set()
-        draft_gate.set()
         barrier = harness.session._latest
         assert barrier is not None
+        commit_gate.set()  # the mic's commit returns while the tab's draft is still being decoded
+        await asyncio.sleep(0.02)
+        assert not barrier.done(), "the barrier gave up waiting for the tab's draft"
+        draft_gate.set()
         await asyncio.gather(barrier, return_exceptions=True)
         assert sorted(harness.commits) == [(1, "2.25", 0.0, 2.25, -1), (2, "1.00", 0.0, 1.0, -1)]
         assert harness.of_type("preview") == [] and harness.sent[-1]["type"] == "paused"
@@ -750,6 +759,7 @@ async def test_a_barrier_that_outlives_its_budget_fails_the_session_and_leaks_no
 
     async with quiet_session(transcribe) as harness:
         await harness.push((2.75, speech(2.0) + hush(0.75)))
+        assert harness.source.inflight is not None  # the commit decode the barrier will wait for
         harness.session.submit("pause")
         await wait_until(lambda: harness.failures, seconds=3.0)
         assert harness.failures == [("provider_error", "pause barrier timed out after 0.3s")]
