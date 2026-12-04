@@ -29,9 +29,11 @@ from gigaam_transcriber.live_hints_service import (
     LiveHintsBounds,
     generate_hints,
 )
+from gigaam_transcriber.live_pause_session import PauseCommitSession
 from gigaam_transcriber.live_stream_client import (
     AUDIO_PROTOCOL,
     CLOSE_STREAM_UNAVAILABLE,
+    MODE_PAUSES,
     TEARDOWN_MESSAGE,
     SidecarSettings,
     reap,
@@ -140,7 +142,7 @@ class _LiveHintsSession:
         self._recv_queue: asyncio.Queue = asyncio.Queue(maxsize=self._bounds.recv_queue)
         self._process_queue: asyncio.Queue = asyncio.Queue(maxsize=self._bounds.process_queue)
         # Live v2 (pcm_stream_v2): set once the opt-in is acknowledged.
-        self._stream: LiveStreamSession | None = None
+        self._stream: LiveStreamSession | PauseCommitSession | None = None
         self._frames: StreamSession | None = None
         self._legacy_audio = False  # any v1 chunk queued: v2 can never be negotiated afterwards
         self._ended = asyncio.Event()
@@ -568,9 +570,8 @@ class _LiveHintsSession:
             )
             return
 
-        if self._stream is None and not (
-            eligible and await sidecar_ready(self._sidecar.endpoint)
-        ):
+        pauses = self._sidecar.mode == MODE_PAUSES
+        if self._stream is None and not (eligible and (pauses or await sidecar_ready(self._sidecar.endpoint))):
             await self._end_stream(
                 ErrorMessage(
                     code="stream_unavailable",
@@ -581,16 +582,31 @@ class _LiveHintsSession:
             return
 
         if self._stream is None:
-            stream = LiveStreamSession(
-                self._sidecar.endpoint,
-                tags,
-                emit=self._channel.emit,
-                send=self._channel.send,
-                on_commit=self._commit_stream_segment,
-                on_failure=self._stream_failed,
-                max_total_bytes=self._frames.limits.max_total_bytes if self._frames is not None else None,
-            )
             try:
+                if pauses:
+                    # No sidecar: drafts and commits are decoded by the regular ASR provider.
+                    stream = PauseCommitSession(
+                        tags,
+                        self._adapter.transcribe_wav,
+                        send=self._channel.send,
+                        on_commit=self._commit_stream_segment,
+                        on_failure=self._stream_failed,
+                        max_total_bytes=self._frames.limits.max_total_bytes
+                        if self._frames is not None
+                        else None,
+                    )
+                else:
+                    stream = LiveStreamSession(
+                        self._sidecar.endpoint,
+                        tags,
+                        emit=self._channel.emit,
+                        send=self._channel.send,
+                        on_commit=self._commit_stream_segment,
+                        on_failure=self._stream_failed,
+                        max_total_bytes=self._frames.limits.max_total_bytes
+                        if self._frames is not None
+                        else None,
+                    )
                 await stream.start()
             except Exception as e:  # noqa: BLE001 - refused, timed out or any other fault: not available
                 logger.warning("live-asr stream could not be opened: %s: %s", type(e).__name__, e)

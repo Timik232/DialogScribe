@@ -175,11 +175,16 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `ADMIN_PASSWORD` | Пароль администратора | — |
 | `SMTP_HOST` | SMTP-сервер для email | `smtp.mail.ru` |
 | `SMTP_PORT` | Порт SMTP | `465` |
-| `LIVE_ASR_MODE` | `window` или `stream`; `stream` включает опциональный потоковый протокол при доступном sidecar | `window` |
+| `LIVE_ASR_MODE` | `window`, `stream` или `pauses`. `stream` включает опциональный потоковый протокол при доступном sidecar; `pauses` — тот же протокол без sidecar: черновики и коммит по паузам на обычном ASR-провайдере | `window` |
 | `LIVE_ASR_ENDPOINT` | Адрес sidecar для потокового распознавания | `ws://live-asr:8080` |
 | `LIVE_ASR_CANARY_USER_ID` | Пусто — все пользователи; иначе только указанный id | пусто |
+| `LIVE_ASR_PREVIEW_INTERVAL` | Только `pauses`: секунды между черновиками одного источника (0,2–5) | `1.0` |
+| `LIVE_ASR_MIN_PAUSE_MS` | Только `pauses`: пауза, после которой кусок может быть зафиксирован (200–2000) | `500` |
+| `LIVE_ASR_MIN_SEGMENT_MS` | Только `pauses`: минимальная длина куска для коммита по паузе (500–5000) | `2000` |
+| `LIVE_ASR_MAX_SEGMENT_MS` | Только `pauses`: потолок буфера, кусок фиксируется и без паузы (3000–15000) | `8000` |
+| `LIVE_ASR_MIN_RANGE_DB` | Только `pauses`: минимальный разброс громкого и тихого для адаптивного порога (6–60) | `20` |
 
-Описание Live-потока и его ограничений: `docs/design/live-streaming.md`; контракт и настройка sidecar: `services/live-asr/README.md`.
+Описание Live-потока и его ограничений: `docs/design/live-streaming.md`; контракт и настройка sidecar: `services/live-asr/README.md`; режим без sidecar (коммит по паузам): `docs/design/live-pause-commit.md`.
 
 ## Структура проекта
 

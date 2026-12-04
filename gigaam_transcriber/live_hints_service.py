@@ -218,6 +218,15 @@ class AudioAdapter:
         """Decode base64 WebM audio and delegate to :meth:`process_chunk_bytes`."""
         return await self.process_chunk_bytes(base64.b64decode(audio_b64), source)
 
+    async def transcribe_wav(self, wav_bytes: bytes) -> str:
+        """Send raw 16 kHz mono PCM16 (as a WAV file) to the ASR provider, retry policy included.
+
+        The live pause-commit session decodes its drafts and commits through here, i.e. the very
+        provider and request path the window mode uses.
+        """
+        text = await self._asr_client.transcribe_raw(wav_bytes, "live.wav")
+        return text or ""
+
     async def process_chunk_bytes(self, raw_bytes: bytes, source: str) -> str:
         """Convert raw WebM audio to WAV via ffmpeg and send to ASR.
 

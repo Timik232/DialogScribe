@@ -164,3 +164,28 @@ test('negotiation helpers read the v2 ack strictly', () => {
 	assert.equal(advertisesStream({ audio_protocols: [] }), false);
 	assert.equal(advertisesStream({ status: 'ready' }), false);
 });
+
+test('replace previews re-read the draft instead of appending', () => {
+	let s = initialStreamState();
+	s = applyPreview(s, { type: 'preview', source: 1, epoch: 0, replace: true, words: [{ n: 0, text: 'при', start: 0, end: 1 }] });
+	s = applyPreview(s, { type: 'preview', source: 1, epoch: 0, replace: true, words: [{ n: 1, text: 'привет', start: 0, end: 2 }] });
+	assert.equal(previewText(s)[1], 'привет');
+	assert.deepEqual(
+		s.previews[1]?.words.map((w) => w.n),
+		[1]
+	);
+	// an empty replace withdraws the draft; without a draft it is a no-op
+	assert.equal(applyPreview(s, { type: 'preview', source: 2, epoch: 0, replace: true, words: [] }), s);
+	s = applyPreview(s, { type: 'preview', source: 1, epoch: 0, replace: true, words: [] });
+	assert.equal(s.previews[1], null);
+	// the committed floor still applies, and numbers keep growing after a commit
+	s = applyPreview(s, { type: 'preview', source: 2, epoch: 0, replace: true, words: [{ n: 0, text: 'x', start: 0, end: 1 }] });
+	s = applyTranscript(s, { text: 'x', speaker: 'user', timestamp: 0, source: 2, covered_word_n: 0 });
+	assert.equal(s.previews[2], null);
+	assert.equal(applyPreview(s, { type: 'preview', source: 2, epoch: 0, replace: true, words: [{ n: 0, text: 'x', start: 0, end: 1 }] }), s);
+	s = applyPreview(s, { type: 'preview', source: 2, epoch: 0, replace: true, words: [{ n: 1, text: 'y', start: 1, end: 2 }] });
+	assert.equal(previewText(s)[2], 'y');
+	// a mixed (non-replace) preview still appends to what the replace preview left
+	s = applyPreview(s, { type: 'preview', source: 2, epoch: 0, words: [{ n: 2, text: 'z', start: 2, end: 3 }] });
+	assert.equal(previewText(s)[2], 'y z');
+});

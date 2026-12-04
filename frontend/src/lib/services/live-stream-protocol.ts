@@ -33,6 +33,12 @@ export interface LivePreviewMessage {
 	source: LiveSource;
 	epoch: number;
 	words: LivePreviewWord[];
+	/**
+	 * Pause-commit mode: `words` re-read the source's whole pending buffer, so
+	 * they replace that source's draft instead of being appended; an empty
+	 * `words` list withdraws it.
+	 */
+	replace?: boolean;
 }
 
 export interface LiveTranscriptSegment {
@@ -142,12 +148,13 @@ function parseWord(word: unknown): LivePreviewWord | null {
 /**
  * Apply a preview event: words are appended per source, keeping only words
  * numbered above both the committed floor and the last word already shown.
- * Previews never touch `segments`.
+ * A `replace` preview starts the draft over (the previous draft is dropped
+ * and its word numbers no longer matter). Previews never touch `segments`.
  */
 export function applyPreview(state: LiveStreamState, message: LivePreviewMessage): LiveStreamState {
 	const source = message.source;
 	if (!isLiveSource(source)) return state;
-	const previous = state.previews[source];
+	const previous = message.replace ? null : state.previews[source];
 	const floor = Math.max(state.covered[source], previous ? previous.words[previous.words.length - 1].n : -1);
 	const kept: LivePreviewWord[] = [];
 	for (const raw of Array.isArray(message.words) ? message.words : []) {
@@ -156,7 +163,12 @@ export function applyPreview(state: LiveStreamState, message: LivePreviewMessage
 			kept.push(word);
 		}
 	}
-	if (kept.length === 0) return state;
+	if (kept.length === 0) {
+		// A replace preview with nothing to show withdraws the source's draft.
+		return message.replace && state.previews[source]
+			? { ...state, previews: { ...state.previews, [source]: null } }
+			: state;
+	}
 	return {
 		...state,
 		previews: {
