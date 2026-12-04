@@ -14,6 +14,12 @@ No sidecar and no streaming decoder. Every source keeps the PCM16 received since
 Committed text is the only thing that reaches transcript, hints and save, exactly like the commits
 of :class:`~gigaam_transcriber.live_stream_session.LiveStreamSession`; drafts never do.
 
+
+Nothing waits on the provider inside the loop that takes packets: every draft and every commit is
+decoded in a task of its own (one per source at a time), so a slow answer never lets the packet
+queue overflow, and a ``pause``/``stop`` barrier first waits for the call in flight: it never
+commits the same audio twice and never commits under a draft that is still being decoded.
+
 Quiet/loud is the rule of the adapter's pause splitter (``app/pause_split.py``), fed with the last
 15 s of 10 ms frame levels instead of a whole upload: an Otsu split into quiet and loud classes
 gives the floor (10th percentile when at least a tenth of the frames are quiet, else the quiet
@@ -74,6 +80,7 @@ MIN_PREVIEW_MS = 500
 DECODE_TIMEOUT_SECONDS = 10.0
 RETRY_COOLDOWN_SECONDS = 2.0
 BARRIER_TIMEOUT_SECONDS = 15.0
+REPORT_TIMEOUT_SECONDS = 5.0  # how long close waits for a failure's last word
 SEARCH_MS = 5000  # a cap cut looks back this far for the quietest frame
 
 _RUNNING = "running"
@@ -234,6 +241,7 @@ class _Source:
         self.tag = tag
         self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=MAX_QUEUED_PACKETS)
         self.task: asyncio.Task | None = None
+        self.inflight: asyncio.Task | None = None  # the provider call in progress, if any
         self.next_seq = 0
         # Buffer since the last commit; ``frame_db``/``quiet`` are aligned with its frames.
         self.buf = bytearray()
@@ -279,6 +287,8 @@ class PauseCommitSession:
         self.epoch = 0
         self._barriers: set[asyncio.Task] = set()
         self._latest: asyncio.Task | None = None
+        self._flushing = False  # a barrier owns the buffers: the loops start no provider call
+        self._reporting: asyncio.Task | None = None
 
     # ── lifecycle ──────────────────────────────────────────────────────────────
 
@@ -301,15 +311,28 @@ class PauseCommitSession:
         self.flow = _FAILED
         barriers, self._barriers = self._barriers, set()
         self._latest = None
+        current = asyncio.current_task()
         tasks = [s.task for s in self._sources.values() if s.task is not None] + list(barriers)
+        calls = [s.inflight for s in self._sources.values() if s.inflight is not None]
+        reporting, self._reporting = self._reporting, None
         for source in self._sources.values():
             source.task = None
-        for task in tasks:
-            if task is not asyncio.current_task():
+        for task in tasks + calls:
+            if task is not current:
                 task.cancel("live pause session closed")
-        for task in tasks:
-            if task is not asyncio.current_task():
+        for task in tasks + calls:
+            if task is not current:
                 pending = await reap(task, cancel=False, pending=pending)
+        if reporting is not None and reporting is not current:
+            # A failure's last word reaches the client before the channel is shut down.
+            try:
+                pending = await with_timeout(
+                    reap(reporting, cancel=False, pending=pending), REPORT_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                logger.warning(
+                    "live pause failure report did not finish within %gs", REPORT_TIMEOUT_SECONDS
+                )
         return pending
 
     # ── audio in ───────────────────────────────────────────────────────────────
@@ -368,33 +391,63 @@ class PauseCommitSession:
     # ── the per-source loop ────────────────────────────────────────────────────
 
     async def _run(self, source: _Source) -> None:
+        """Take packets as fast as they arrive: nothing here waits on the ASR provider."""
         loop = asyncio.get_running_loop()
         source.next_preview_at = loop.time() + self._settings.preview_interval
         try:
             while True:
-                try:
-                    pcm = await asyncio.wait_for(
-                        source.queue.get(), max(0.0, source.next_preview_at - loop.time())
-                    )
-                except TimeoutError:
-                    pcm = None
+                pcm = None
+                wait = source.next_preview_at - loop.time()
+                if wait > 0:
+                    try:
+                        pcm = await asyncio.wait_for(source.queue.get(), wait)
+                    except asyncio.TimeoutError:  # not the builtin TimeoutError before 3.11
+                        pass
+                else:
+                    try:
+                        pcm = source.queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
                 if pcm is not None:
                     try:
                         self._feed(source, pcm)
                     finally:
+                        # Fed, not decoded: a barrier's join() must not wait for a provider call.
                         source.queue.task_done()
-                    cut = self._plan_cut(source)
-                    if cut is not None:
-                        await self._commit(source, cut)
+                    self._start_commit(source)
                 now = loop.time()
                 if now >= source.next_preview_at:
                     source.next_preview_at = now + self._settings.preview_interval
-                    await self._maybe_preview(source, now)
+                    self._start_preview(source)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - a dead loop must end the session, not hang it
             logger.exception("live pause session source %s loop failed", source.tag)
             self._fail("provider_error", f"source {source.tag}: session loop failed")
+
+    def _spawn(self, source: _Source, call: Awaitable[object], what: str) -> None:
+        """Run one provider call of a source outside its loop, one call per source at a time."""
+        source.inflight = asyncio.create_task(
+            self._own(source, call, what), name=f"lh-pause-{what}"
+        )
+
+    async def _own(self, source: _Source, call: Awaitable[object], what: str) -> None:
+        try:
+            await call
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a fault inside a call ends the session, never the loop
+            logger.exception("live pause %s of source %s failed", what, source.tag)
+            self._fail("provider_error", f"source {source.tag}: {what} failed")
+        finally:
+            source.inflight = None
+
+    def _start_commit(self, source: _Source) -> None:
+        """Plan the next commit after a packet, again once the call it started is over."""
+        if source.inflight is None and not self._flushing:
+            cut = self._plan_cut(source)
+            if cut is not None:
+                self._spawn(source, self._commit(source, cut), "commit")
 
     def _threshold(self, source: _Source) -> float | None:
         """Level below which a frame counts as quiet; ``None`` while no pause can be told at all."""
@@ -499,83 +552,96 @@ class PauseCommitSession:
         text = await asyncio.wait_for(self._transcribe(_wav_bytes(pcm)), DECODE_TIMEOUT_SECONDS)
         return (text or "").strip()
 
-    async def _clear_draft(self, source: _Source) -> None:
-        if source.preview_text and not self._closed:  # a draft is shown while its text is kept
-            source.preview_text = ""
-            await self._send(
-                PreviewMessage(
-                    source=source.tag, epoch=self.epoch, replace=True, words=[]
-                ).model_dump()
-            )
+    def _empty_draft(self, source: _Source) -> dict[str, Any]:
+        return PreviewMessage(
+            source=source.tag, epoch=self.epoch, replace=True, words=[]
+        ).model_dump()
 
-    async def _commit(self, source: _Source, cut: int) -> bool:
-        """Decode ``[0, cut)`` as one piece and hand it to ``on_commit``; ``False`` leaves the buffer untouched."""
+    async def _drop(self, source: _Source) -> None:
+        """Let the whole buffer go undecoded and withdraw its draft, if one is shown."""
+        shown = bool(source.preview_text) and not self._closed
+        self._reset(source)  # before the await: packets fed meanwhile are kept
+        if shown:
+            await self._send(self._empty_draft(source))
+
+    async def _commit(self, source: _Source, cut: int, *, patient: bool = False) -> bool:
+        """Decode ``[0, cut)`` as one piece and hand it to ``on_commit``; ``False`` keeps the buffer.
+
+        A commit the loop plans waits out the cooldown after a failed decode; the flush of a
+        ``pause``/``stop`` barrier (``patient``) tries once more, whatever happened before.
+        """
         if cut < 0:
-            await self._clear_draft(source)
-            self._reset(source)
+            await self._drop(source)
             return True
         frames = len(source.frame_db)
         start = self._buffer_start(source)
         end = start + cut * FRAME_SAMPLES / SAMPLE_RATE
-        # ``preview_n`` only ever grows, so draft numbers stay above every committed floor; the
-        # client is told which drafts a commit covers only while one is actually shown.
-        covered, text = (source.preview_n if source.preview_text else -1), ""
         loop = asyncio.get_running_loop()
+        if cut >= MIN_PIECE_FRAMES and not patient and loop.time() < source.cooldown_until:
+            # The provider just failed: do not hammer it ...
+            if frames >= 3 * self._settings.max_segment_frames:
+                # ... but never hold audio unbounded.
+                logger.error(
+                    "live pause buffer of source %s holds %d frames after failures; dropped",
+                    source.tag,
+                    frames,
+                )
+                await self._drop(source)
+            return False
+        text = ""
         if cut >= MIN_PIECE_FRAMES:
-            if loop.time() < source.cooldown_until:  # the provider just failed: do not hammer it
-                if (
-                    frames >= 3 * self._settings.max_segment_frames
-                ):  # ... but never hold audio unbounded
-                    logger.error(
-                        "live pause buffer of source %s holds %d frames after failures; dropped",
-                        source.tag,
-                        frames,
-                    )
-                    await self._clear_draft(source)
-                    self._reset(source)
-                return False
             try:
                 text = await self._decode(bytes(source.buf[: cut * FRAME_BYTES]))
-            except Exception:  # noqa: BLE001 - provider down or slow: keep the audio for the next commit
+            except Exception:  # noqa: BLE001 - provider down or slow: keep the audio for the next
                 logger.warning(
                     "live pause commit decode failed; audio kept for the next commit", exc_info=True
                 )
                 source.cooldown_until = loop.time() + RETRY_COOLDOWN_SECONDS
                 return False
+            if self._closed:  # the session ended while the provider was thinking
+                return False
+        # The loop kept feeding during the decode; nothing above ``cut`` was touched by that.
         del source.buf[: cut * FRAME_BYTES]
         del source.frame_db[:cut]
         del source.quiet[:cut]
         self._sync_state(source)
-        source.preview_text = ""
+        # ``preview_n`` only ever grows, so draft numbers stay above every committed floor; the
+        # client is told which drafts a commit covers only while one is actually shown.
+        covered, source.preview_text = (source.preview_n if source.preview_text else -1), ""
         if text:
             result = self._on_commit(source.tag, text, start, end, covered)
             if asyncio.iscoroutine(result):
                 await result
         elif covered >= 0:
-            await self._send(
-                PreviewMessage(
-                    source=source.tag, epoch=self.epoch, replace=True, words=[]
-                ).model_dump()
-            )
+            await self._send(self._empty_draft(source))
         return True
 
-    async def _maybe_preview(self, source: _Source, now: float) -> None:
-        """Re-read the whole buffer as one draft; the client replaces its previous draft."""
-        if self._closed or self.flow != _RUNNING or now < source.cooldown_until:
+    def _start_preview(self, source: _Source) -> None:
+        """Due: re-read the whole buffer as one draft; the client replaces its previous draft."""
+        if source.inflight is not None or self._flushing or self._closed or self.flow != _RUNNING:
             return
-        if len(source.frame_db) < MIN_PREVIEW_FRAMES or source.speech_frames == 0:
+        if (
+            asyncio.get_running_loop().time() < source.cooldown_until
+            or len(source.frame_db) < MIN_PREVIEW_FRAMES
+            or source.speech_frames == 0
+        ):
             return
+        self._spawn(source, self._finish_preview(source, bytes(source.buf)), "preview")
+
+    async def _finish_preview(self, source: _Source, pcm: bytes) -> None:
         try:
-            text = await self._decode(bytes(source.buf))
+            text = await self._decode(pcm)
         except Exception:  # noqa: BLE001 - a draft is optional; the commit retries
             logger.debug("live pause preview decode failed", exc_info=True)
             return
-        if self._closed or self.flow != _RUNNING or not text or text == source.preview_text:
-            return
+        if self._closed or self.flow != _RUNNING or self._flushing or not text:
+            return  # a barrier took over while the provider was thinking: it commits instead
+        if text == source.preview_text:
+            return  # unchanged audio: no repeated draft
         source.preview_n += 1
         source.preview_text = text
         start = self._buffer_start(source)
-        end = min(start + len(source.buf) / 2 / SAMPLE_RATE, source.total_samples / SAMPLE_RATE)
+        end = min(start + len(pcm) / 2 / SAMPLE_RATE, source.total_samples / SAMPLE_RATE)
         await self._send(
             PreviewMessage(
                 source=source.tag,
@@ -628,28 +694,48 @@ class PauseCommitSession:
             return
         if self.flow == (_PAUSED if kind == "pause" else _STOPPED):
             return
-        if self.flow == _RUNNING:
+        # ``stop`` from PAUSED still commits what an earlier flush could not (the sidecar session's
+        # commit_pending() is unconditional too). While the flag is set the loops keep taking
+        # packets but start no provider call, so the flush owns every buffer.
+        self._flushing = True
+        try:
             for source in self._sources.values():
-                await source.queue.join()
+                await source.queue.join()  # every accepted packet is in its buffer
+                await self._settle(source)  # ... and the provider call it started has returned
             await self._flush()
+        finally:
+            self._flushing = False
+        if kind == "stop":
+            for source in self._sources.values():
+                if source.speech_frames:
+                    logger.warning(
+                        "live pause stop leaves %.1f s of source %s undecoded",
+                        source.speech_frames * FRAME_MS / 1000,
+                        source.tag,
+                    )
         self.flow = _PAUSED if kind == "pause" else _STOPPED
         ack = "paused" if kind == "pause" else "stopped"
         await self._send(ControlAckMessage(type=ack, epoch=self.epoch).model_dump())
+
+    async def _settle(self, source: _Source) -> None:
+        """Wait for the provider call a source has in flight: nothing may commit under it."""
+        call = source.inflight
+        if call is not None:
+            await asyncio.wait({call})  # the call's own cancellation is not this barrier's
 
     async def _flush(self) -> None:
         """Commit what every source still holds; a failed decode keeps the audio for after the resume."""
         for source in self._sources.values():
             frames = len(source.frame_db)
             if frames < MIN_PIECE_FRAMES or source.speech_frames == 0:
-                await self._clear_draft(source)
-                self._reset(source)
+                await self._drop(source)
                 continue
             cut = (
                 frames
                 if source.pause_start is None
                 else min(frames, source.pause_start + self._settings.pause_frames // 2)
             )
-            await self._commit(source, cut)
+            await self._commit(source, cut, patient=True)
 
     # ── failure ────────────────────────────────────────────────────────────────
 
@@ -665,7 +751,7 @@ class PauseCommitSession:
         for barrier in list(self._barriers):
             if barrier is not current:
                 barrier.cancel()
-        asyncio.create_task(self._report(code, message), name="lh-pause-failure")
+        self._reporting = asyncio.create_task(self._report(code, message), name="lh-pause-failure")
 
     async def _report(self, code: str, message: str) -> None:
         if self._on_failure is None:

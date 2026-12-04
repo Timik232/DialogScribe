@@ -56,6 +56,14 @@ def decoder(log: list[float], reply=None):
     return transcribe
 
 
+async def wait_until(predicate, seconds: float = 2.0) -> None:
+    """Let the session work until ``predicate()`` holds; fails instead of hanging."""
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "the session did not get there in time"
+        await asyncio.sleep(0.005)
+
+
 class Harness:
     def __init__(self, transcribe, *, tags=(1,), max_total_bytes=None, **settings) -> None:
         self.sent: list[dict] = []
@@ -445,7 +453,7 @@ async def test_drafts_replace_each_other_and_the_commit_says_which_they_covered(
         assert len(harness.of_type("preview")) == 2  # a committed buffer has no draft
 
         await harness.push((2.0, speech(2.0, seed=7)))
-        await asyncio.sleep(0.12)
+        await wait_until(lambda: len(harness.of_type("preview")) >= 3)
         third = harness.of_type("preview")[2]
         assert (
             third["words"][0]["n"] == 2 and third["words"][0]["text"] == "2.35"
@@ -472,6 +480,94 @@ async def test_a_draft_needs_speech_and_half_a_second_of_audio():
             "1.30"
         ]  # what will be committed
         assert drafts[0]["words"][0]["start"] == 0.0 and drafts[0]["words"][0]["end"] == 1.3
+
+
+# ── provider calls never block the packet loop ───────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_pause_during_a_commit_decode_commits_the_piece_once():
+    """A barrier that arrives while the commit's decode runs waits for it instead of repeating it."""
+    gate = asyncio.Event()
+
+    async def transcribe(wav: bytes) -> str:
+        await gate.wait()
+        return f"{wav_seconds(wav):.2f}"
+
+    async with quiet_session(transcribe) as harness:
+        feeding = asyncio.create_task(harness.push((2.75, speech(2.0) + hush(0.75))))
+        await wait_until(lambda: harness.source.inflight is not None)  # the commit is being decoded
+        harness.session.submit("pause")
+        await asyncio.sleep(0.02)  # ... and the barrier is now waiting behind it
+        gate.set()
+        await feeding
+        await asyncio.gather(harness.session._latest, return_exceptions=True)
+        assert harness.commits == [(1, "2.25", 0.0, 2.25, -1)]
+        assert [message["type"] for message in harness.sent] == ["paused"]
+        assert harness.failures == [] and len(harness.source.frame_db) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_draft_being_decoded_when_pause_arrives_is_not_shown():
+    """No draft may reach the client once its audio was committed without any draft being shown."""
+    gate = asyncio.Event()
+
+    async def transcribe(wav: bytes) -> str:
+        await gate.wait()
+        return f"{wav_seconds(wav):.2f}"
+
+    async with session_for(transcribe, preview_interval=0.2) as harness:
+        await harness.push((2.0, speech(2.0)))
+        await wait_until(lambda: harness.source.inflight is not None)  # a draft is being decoded
+        harness.session.submit("pause")
+        await asyncio.sleep(0.02)
+        gate.set()
+        await asyncio.gather(harness.session._latest, return_exceptions=True)
+        assert harness.of_type("preview") == []
+        assert harness.commits == [(1, "2.00", 0.0, 2.0, -1)]
+        assert [message["type"] for message in harness.sent] == ["paused"]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_decoder_does_not_starve_the_packet_queue():
+    """Packets keep being taken while the provider thinks: no overflow, nothing lost."""
+
+    async def transcribe(wav: bytes) -> str:
+        await asyncio.sleep(0.3)  # fifteen 100 ms packets per decode; the queue holds ten
+        return f"{wav_seconds(wav):.2f}"
+
+    async with quiet_session(transcribe) as harness:
+        for frame in harness.frames(6.0, speech(2.0) + hush(4.0)):
+            harness.session.accept("mic", frame)
+            await asyncio.sleep(0.02)  # five times real time
+        await wait_until(lambda: harness.source.total_samples == 6 * SAMPLE_RATE)
+        await harness.barrier("stop")
+        assert harness.failures == []
+        assert harness.commits == [(1, "2.25", 0.0, 2.25, -1)]
+        assert harness.source.queue.qsize() == 0 and not harness.source.buf
+
+
+@pytest.mark.asyncio
+async def test_stop_from_paused_commits_what_a_failed_flush_kept():
+    """``pause`` while the provider is down keeps the audio; ``stop`` must not lose it silently."""
+    up = False
+
+    async def transcribe(wav: bytes) -> str:
+        if not up:
+            raise RuntimeError("provider down")
+        return f"{wav_seconds(wav):.2f}"
+
+    async with quiet_session(transcribe) as harness:
+        await harness.push((2.5, speech(2.5)))
+        await harness.barrier("pause")  # no pause in the audio: only the flush could commit
+        assert harness.commits == [] and harness.failures == []
+        assert [message["type"] for message in harness.sent] == ["paused"]
+        assert len(harness.source.frame_db) == 250
+        up = True
+        await harness.barrier("stop")  # without a resume in between
+        assert harness.commits == [(1, "2.50", 0.0, 2.5, -1)]
+        assert [message["type"] for message in harness.sent] == ["paused", "stopped"]
+        assert not harness.source.frame_db
 
 
 # ── barriers and protocol ─────────────────────────────────────────────────────
@@ -708,3 +804,14 @@ def test_ws_pause_mode_survives_a_provider_that_stays_down(pauses_env, monkeypat
         }  # the barrier still answers
         ws.send_json({"type": "stop"})
         assert unseq(until_within(ws, "stopped")[-1]) == {"type": "stopped", "epoch": 0}
+
+
+def test_ws_an_inverted_segment_range_is_stream_unavailable_not_a_crash(pauses_env, monkeypatch):
+    monkeypatch.setenv("LIVE_ASR_MIN_SEGMENT_MS", "5000")
+    monkeypatch.setenv("LIVE_ASR_MAX_SEGMENT_MS", "3000")
+    app = make_app(monkeypatch)
+    with TestClient(app) as client, client.websocket_connect(PATH) as ws:
+        authenticate(ws)
+        ws.send_json(OPT_IN)
+        assert ws.receive_json()["code"] == "stream_unavailable"  # a setting fault, not a 1011
+        expect_close(ws, 4420)
