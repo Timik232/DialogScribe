@@ -1,0 +1,80 @@
+"""Speaker-count estimation on synthetic embeddings (numpy/scikit-learn only)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from gigaam_transcriber.speaker_count import (
+    agglomerative_labels,
+    assign_speakers,
+    estimate_speaker_count,
+)
+
+
+def _clusters(
+    n_clusters: int, per_cluster: int = 8, noise: float = 0.05, seed: int = 0
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    directions = np.linalg.qr(rng.normal(size=(192, n_clusters)))[0].T
+    points = []
+    for cluster in range(n_clusters):
+        for _ in range(per_cluster):
+            vector = directions[cluster] + noise * rng.normal(size=192)
+            points.append(vector / np.linalg.norm(vector))
+    rng.shuffle(points)
+    return np.array(points)
+
+
+@pytest.mark.parametrize("method", ["threshold", "eigengap"])
+@pytest.mark.parametrize("n_clusters", [1, 2, 3, 4])
+def test_estimates_known_cluster_count(method: str, n_clusters: int) -> None:
+    embeddings = _clusters(n_clusters, seed=n_clusters)
+    durations = np.full(len(embeddings), 3.0)
+    count, labels = estimate_speaker_count(embeddings, durations, method=method)
+    assert count == n_clusters
+    assert len(np.unique(labels)) == n_clusters
+
+
+def test_short_cluster_is_folded_into_its_neighbour() -> None:
+    embeddings = _clusters(2, per_cluster=10, seed=5)
+    durations = np.full(len(embeddings), 5.0)
+    # an 0.4 s fragment of a third "speaker" (orthogonal direction) must not create a speaker
+    extra = np.zeros(192)
+    extra[-1] = 1.0
+    embeddings = np.vstack([embeddings, extra])
+    durations = np.append(durations, 0.4)
+    count, _ = estimate_speaker_count(embeddings, durations, method="threshold")
+    assert count == 2
+
+
+def test_no_speech_and_single_segment() -> None:
+    assert estimate_speaker_count(np.zeros((0, 192)), np.zeros(0))[0] == 0
+    count, labels = estimate_speaker_count(np.ones((1, 192)), np.array([2.0]))
+    assert count == 1 and labels.tolist() == [0]
+
+
+def test_unknown_method_is_rejected() -> None:
+    with pytest.raises(ValueError, match="Unknown speaker-count method"):
+        estimate_speaker_count(_clusters(2), np.full(16, 2.0), method="magic")
+
+
+def test_assign_speakers_attaches_short_segments_to_centroids() -> None:
+    reliable = _clusters(2, per_cluster=6, seed=1)
+    # short segments: one clearly near each cluster, plus one unreliable sample
+    short = np.array([reliable[0] * 0.9, reliable[6] * 0.9, reliable[3] + 0.2])
+    embeddings = np.vstack([reliable, short])
+    durations = np.append(np.full(len(reliable), 4.0), [0.6, 0.6, 0.6])
+    mask = durations >= 1.0
+    labels = assign_speakers(embeddings, durations, 2, reliable=mask)
+    assert len(np.unique(labels[: len(reliable)])) == 2
+    assert labels[len(reliable)] == labels[0] and labels[len(reliable) + 1] == labels[6]
+
+
+def test_assign_speakers_degenerate_inputs() -> None:
+    embeddings = _clusters(3, per_cluster=2, seed=2)
+    durations = np.full(6, 3.0)
+    assert assign_speakers(embeddings, durations, 1).tolist() == [0] * 6
+    # fewer points than clusters: every point becomes its own cluster
+    assert sorted(assign_speakers(embeddings[:2], durations[:2], 3).tolist()) == [0, 1]
+    assert agglomerative_labels(embeddings, 1).tolist() == [0] * 6
