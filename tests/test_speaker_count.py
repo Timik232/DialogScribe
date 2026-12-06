@@ -52,6 +52,24 @@ def test_short_cluster_is_folded_into_its_neighbour() -> None:
     assert count == 2
 
 
+def test_threshold_method_honours_max_speakers() -> None:
+    # 12 well-separated voices under the ceiling of 8: the stopping distance alone keeps
+    # all 12, the ceiling re-clusters with a fixed count
+    embeddings = _clusters(12, per_cluster=2, seed=12)
+    durations = np.full(len(embeddings), 3.0)
+    count, labels = estimate_speaker_count(embeddings, durations, max_speakers=8)
+    assert count == 8
+    assert len(np.unique(labels)) == 8
+
+
+def test_short_recording_keeps_the_split_when_no_cluster_reaches_the_floor() -> None:
+    # two voices, 4 s each: nobody reaches the 5 s floor, so there is no big cluster to fold into
+    embeddings = _clusters(2, per_cluster=2, seed=3)
+    durations = np.full(len(embeddings), 4.0)
+    count, labels = estimate_speaker_count(embeddings, durations)
+    assert count == 2 and sorted(np.unique(labels).tolist()) == [0, 1]
+
+
 def test_no_speech_and_single_segment() -> None:
     assert estimate_speaker_count(np.zeros((0, 192)), np.zeros(0))[0] == 0
     count, labels = estimate_speaker_count(np.ones((1, 192)), np.array([2.0]))

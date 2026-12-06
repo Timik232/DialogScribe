@@ -298,11 +298,18 @@ def strategies(embeddings, durations, k_true: int, grid: bool = False):
     yield "oracleK+reliable", assign_speakers(embeddings, durations, k_true, reliable=reliable)
     for theta in (0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8):
         k_hat, labels = estimate_speaker_count(
-            embeddings, durations, method="threshold", threshold=theta
+            embeddings,
+            durations,
+            method="threshold",
+            threshold=theta,
+            max_speakers=8,
+            min_cluster_seconds=2.0,
         )
         labels = assign_speakers(embeddings, durations, k_hat, reliable=reliable)
         yield f"thr@{theta:.2f}", labels
-    k_hat, _ = estimate_speaker_count(embeddings, durations, method="eigengap")
+    k_hat, _ = estimate_speaker_count(
+        embeddings, durations, method="eigengap", min_cluster_seconds=2.0
+    )
     yield "eigengap", assign_speakers(embeddings, durations, k_hat, reliable=reliable)
     # candidate production default, chosen on the dev split (see the design doc). Mirrors
     # HybridDiarization.diarize(): the count is estimated on the reliable phrases only.
@@ -316,6 +323,7 @@ def strategies(embeddings, durations, k_true: int, grid: bool = False):
         method="threshold",
         threshold=0.7,
         min_cluster_seconds=5.0,
+        max_speakers=8,
     )
     yield (
         "cal@0.70/mc5/rs2",
@@ -323,7 +331,12 @@ def strategies(embeddings, durations, k_true: int, grid: bool = False):
     )
     # same stop rule, but the count is estimated on every phrase including the short ones
     k_hat, _ = estimate_speaker_count(
-        embeddings, durations, method="threshold", threshold=0.7, min_cluster_seconds=5.0
+        embeddings,
+        durations,
+        method="threshold",
+        threshold=0.7,
+        min_cluster_seconds=5.0,
+        max_speakers=8,
     )
     yield (
         "cal-all@0.70/mc5/rs2",

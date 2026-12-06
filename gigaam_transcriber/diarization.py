@@ -164,16 +164,19 @@ class _DiarizationModelCache:
 _model_cache = _DiarizationModelCache()
 
 
-def release_diarization_models() -> List[CacheKey]:
-    """Освободить все закэшированные модели диаризации (идемпотентно)."""
-    released = _model_cache.release()
+def release_diarization_models() -> list[CacheKey | str]:
+    """Освободить все закэшированные модели диаризации (идемпотентно).
+
+    Возвращает список освобождённого: ключи кэша эмбеддингов — кортежами,
+    GigaAM VAD — строками ``gigaam_vad:<путь>@<устройство>``.
+    """
+    released: list[CacheKey | str] = list(_model_cache.release())
     try:
         from .gigaam_vad import release_vad_cache
     except ImportError:  # torch не установлен — VAD и так не мог быть загружен
         pass
     else:
-        for name in release_vad_cache():
-            logger.info("Освобождена модель GigaAM VAD из кэша: %s", name)
+        released.extend(release_vad_cache())
     if released:
         logger.info("Модели диаризации освобождены из кэша: %s", released)
     return released

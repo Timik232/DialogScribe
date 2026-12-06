@@ -102,6 +102,17 @@ def test_get_vad_is_cached_and_releasable() -> None:
     gigaam_vad.release_vad_cache()
 
 
+def test_release_diarization_models_reports_the_vad_entry() -> None:
+    from gigaam_transcriber import diarization
+
+    diarization.release_diarization_models()
+    first = gigaam_vad.get_vad(device="cpu")
+    released = diarization.release_diarization_models()
+    # the transcriber's cleanup() logs "nothing to release" unless the VAD entry is reported
+    assert f"gigaam_vad:{first.checkpoint.resolve()}@cpu" in released
+    assert gigaam_vad.release_vad_cache() == []
+
+
 def test_windowing_constants() -> None:
     assert gigaam_vad.STEP_SECONDS == pytest.approx(0.04)
     assert gigaam_vad.WINDOW_FRAMES == 1000

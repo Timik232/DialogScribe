@@ -7,11 +7,13 @@ segment durations from the VAD/silence splitter.
 Two estimators are available:
 
 * ``threshold`` — agglomerative average-linkage clustering over cosine distance
-  with a stopping distance; every cluster shorter than ``min_cluster_seconds``
-  is folded into its most similar cluster.
+  with a stopping distance; every cluster shorter than ``min_cluster_seconds`` is
+  folded into its most similar cluster.
 * ``eigengap`` — normalised-Laplacian eigengap of the clipped cosine affinity.
 
-Both are calibrated on the labelled set in ``docs/design/hybrid-diarization-quality.md``.
+Both honour ``max_speakers`` as a hard ceiling and are calibrated on the labelled
+set in ``docs/design/hybrid-diarization-quality.md``; the defaults below are the
+calibrated production values.
 """
 
 from __future__ import annotations
@@ -54,7 +56,12 @@ def renumber_by_first_appearance(labels: np.ndarray) -> np.ndarray:
 def _merge_small_clusters(
     labels: np.ndarray, centroids: np.ndarray, durations: np.ndarray, min_cluster_seconds: float
 ) -> np.ndarray:
-    """Fold clusters shorter than ``min_cluster_seconds`` into the most similar big cluster."""
+    """Fold clusters shorter than ``min_cluster_seconds`` into the most similar big cluster.
+
+    When every cluster is under the floor there is no big cluster to fold into and
+    the partition is kept as it is: a short two-voice clip stays two speakers
+    instead of collapsing into one.
+    """
     labels = labels.copy()
     while True:
         unique = np.unique(labels)
@@ -62,7 +69,7 @@ def _merge_small_clusters(
             return labels
         total = cluster_durations(labels, durations, int(labels.max()) + 1)
         small = [int(c) for c in unique if total[c] < min_cluster_seconds]
-        if not small:
+        if not small or len(small) == len(unique):
             return labels
         victim = min(small, key=lambda c: total[c])
         others = [int(c) for c in unique if c != victim]
@@ -79,9 +86,9 @@ def estimate_speaker_count(
     embeddings: np.ndarray,
     durations: np.ndarray,
     max_speakers: int = 8,
-    min_cluster_seconds: float = 2.0,
+    min_cluster_seconds: float = 5.0,
     method: str = "threshold",
-    threshold: float = 0.6,
+    threshold: float = 0.7,
 ) -> tuple[int, np.ndarray]:
     """Estimate the number of speakers; returns ``(count, labels)`` for every embedding."""
     if len(embeddings) == 0:
@@ -89,6 +96,7 @@ def estimate_speaker_count(
     unit = _row_normalize(np.asarray(embeddings, dtype=np.float64))
     if len(unit) == 1:
         return 1, np.zeros(1, dtype=int)
+    max_speakers = int(max(1, max_speakers))
     if method == "eigengap":
         count = eigengap_speaker_count(unit, max_speakers=max_speakers)
         labels = agglomerative_labels(unit, count)
@@ -107,6 +115,10 @@ def estimate_speaker_count(
     labels = _merge_small_clusters(
         labels, centroids, np.asarray(durations, dtype=float), min_cluster_seconds
     )
+    if int(labels.max()) + 1 > max_speakers:
+        # The stopping distance alone is unbounded: the ceiling is honoured last,
+        # by re-clustering over the same distances with a fixed cluster count.
+        labels = agglomerative_labels(unit, max_speakers)
     return int(labels.max()) + 1, labels
 
 

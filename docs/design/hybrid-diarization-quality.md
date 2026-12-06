@@ -47,7 +47,10 @@ sha256 вшит в код и проверяется при каждой загр
 (по умолчанию) или `eigengap` (спектральный зазор, опция). `assign_speakers()`:
 кластеризуются только фразы не короче 2 с («надёжные»), короткие получают метку
 ближайшего центра кластера; кластеры короче 5 с присоединяются к ближайшему.
-Потолок — 8 спикеров.
+Потолок — 8 спикеров (`DIARIZATION_MAX_SPEAKERS`): если после слияния мелких кластеров
+их больше потолка, кластеризация повторяется с фиксированным числом. Если ни один
+кластер не набирает 5 с, разбиение сохраняется как есть — короткая запись с двумя
+голосами не схлопывается в одного спикера.
 
 ## 3. Методика измерения
 
@@ -211,6 +214,13 @@ RTF всей диаризации ≈ 0,006; VAD — 3–8 % её времени
 - **Одинаковые голоса.** Похожие голоса (один пол, близкий тембр) сливаются;
   порог 0,70 в этом случае завышен для них так же, как любой фиксированный порог.
 - `eigengap` систематически недооценивает число спикеров; оставлен как опция.
+- **Короткие записи.** Минимум кластера 5 с и надёжные фразы ≥ 2 с калибровались на
+  встречах и часовых записях; на клипах в несколько секунд число спикеров
+  определяется по нескольким шумным эмбеддингам и не измерялось.
+- **Явное число спикеров.** Когда число задано, разбиение то же, что раньше, но
+  номера спикеров идут по первому появлению (раньше — внутренние номера
+  кластеризации); `num_speakers=0` теперь означает «оценить автоматически»
+  (раньше — 2 спикера).
 
 ## 6. Конфигурация и откат
 
@@ -249,13 +259,21 @@ python tools/diar_eval/dataset/validate.py         --root data/diar_eval
 python tools/diar_eval/diar_eval.py embed --root data/diar_eval --cache embeddings_dev.pkl  --splits dev
 python tools/diar_eval/diar_eval.py score --root data/diar_eval --cache embeddings_dev.pkl  --splits dev  --grid --out results_dev_grid.jsonl
 python tools/diar_eval/diar_eval.py embed --root data/diar_eval --cache embeddings_test.pkl --splits test,ami_manual
-python tools/diar_eval/diar_eval.py score --root data/diar_eval --cache embeddings_test.pkl --splits test,ami_manual --out results_test.jsonl
+python tools/diar_eval/diar_eval.py score --root data/diar_eval --cache embeddings_test.pkl --splits test,ami_manual --out results_c5_test.jsonl
 
-python tools/diar_eval/agg.py results_test.jsonl --splits test            # таблица split × сегментатор × стратегия
-python tools/diar_eval/agg.py results_test.jsonl --splits ami_manual --uem # DER в области UEM для встреч
+python tools/diar_eval/agg.py results_c5_test.jsonl --splits test            # таблица split × сегментатор × стратегия
+python tools/diar_eval/agg.py results_c5_test.jsonl --splits ami_manual --uem # DER в области UEM для встреч
 python tools/diar_eval/count_exp.py --root data/diar_eval --splits dev,test,ami_manual --segmenter vad500  # устойчивость числа спикеров
 python tools/diar_eval/time_prod.py --threads 4 --files a.wav b.wav       # скорость прод-контура
 ```
+
+Откуда взяты строки таблиц: §4.1 и §4.3 — `results_c5_{dev,test}.jsonl` (там
+`vad500` — расширение 0,3 с) и `results_final_{dev,test}.jsonl` (строка «расширение
+0,2 с»: `vad500` на момент того прогона расширяла фразы на 0,2 с; явное то же
+расширение — сегментатор `vad500p20`); AMI — `results_final_ami.jsonl`
+(`vad500p30` = расширение 0,3 с, заданное явно). Стратегия `cal@0.70/mc5/rs2`
+повторяет `HybridDiarization.diarize()`: порог 0,70, минимум кластера 5 с, потолок
+8, число считается только по надёжным фразам ≥ 2 с.
 
 Артефакты измерения (манифесты, RTTM, jsonl с результатами, таблицы) сохранены
 вне репозитория — на хосте разработки, в каталоге плана миграции GigaAM
