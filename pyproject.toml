@@ -79,7 +79,7 @@ where = ["."]
 include = ["gigaam_transcriber*"]
 
 [tool.setuptools.package-data]
-"*" = ["*.yaml", "*.json", "_weights/*.pt"]
+"*" = ["*.yaml", "*.json", "_weights/*.pt", "_weights/*.md", "_weights/LICENSE*"]
 
 [tool.black]
 line-length = 100

@@ -70,10 +70,11 @@ def hybrid_speech_segments(
         try:
             return gigaam_vad_segments(audio_path, device=device)
         except Exception as exc:  # noqa: BLE001 - any front-end failure falls back
+            # One bounded line: a strict-load failure lists every missing key (~10 KB)
             logger.warning(
                 "GigaAM VAD segmentation failed (%s: %s); falling back to the silence splitter",
                 type(exc).__name__,
-                exc,
+                " ".join(str(exc).split())[:300],
             )
     elif segmenter != "silence":
         logger.warning(

@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -32,11 +33,66 @@ SPEAKER_UNKNOWN = "SPEAKER_UNKNOWN"
 # DIARIZATION_SPEAKER_COUNT_METHOD: threshold | eigengap | off (всегда 2 спикера,
 #   прежнее поведение) — применяется, только когда num_speakers не задан.
 HYBRID_SEGMENTER = os.getenv("DIARIZATION_HYBRID_SEGMENTER", "gigaam_vad").strip().lower()
-HYBRID_SPEAKER_COUNT_METHOD = os.getenv("DIARIZATION_SPEAKER_COUNT_METHOD", "threshold").strip().lower()
-HYBRID_SPEAKER_COUNT_THRESHOLD = float(os.getenv("DIARIZATION_SPEAKER_COUNT_THRESHOLD", "0.7"))
-HYBRID_MAX_SPEAKERS = int(os.getenv("DIARIZATION_MAX_SPEAKERS", "8"))
-HYBRID_MIN_CLUSTER_SECONDS = float(os.getenv("DIARIZATION_MIN_CLUSTER_SECONDS", "5.0"))
-HYBRID_RELIABLE_SEGMENT_SECONDS = float(os.getenv("DIARIZATION_RELIABLE_SEGMENT_SECONDS", "2.0"))
+HYBRID_SPEAKER_COUNT_METHODS = ("threshold", "eigengap", "off")
+
+
+def _env_number(
+    environ: Mapping[str, str],
+    name: str,
+    default: float,
+    low: float,
+    high: float,
+    cast: Callable[[str], Any] = float,
+) -> Any:
+    """Число из окружения; пустое значение — как незаданное, всё, что не парсится или
+    вне ``[low, high]`` (диапазоны — как в README), логируется один раз при импорте и
+    заменяется умолчанием."""
+    raw = environ.get(name, "")
+    try:
+        value = cast(raw.strip() or str(default))
+    except ValueError:
+        logger.warning("Неверное %s=%r; использую %s", name, raw, default)
+        return default
+    if not low <= value <= high:
+        logger.warning("%s=%s вне диапазона [%s, %s]; использую %s", name, value, low, high, default)
+        return default
+    return value
+
+
+def _hybrid_settings(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Параметры автоматического числа спикеров из окружения.
+
+    Опечатка в любом из них не должна ронять сервис при старте и не должна ломать
+    каждый запрос гибридной диаризации: как и неизвестный
+    ``DIARIZATION_HYBRID_SEGMENTER``, такое значение заменяется умолчанием.
+    """
+    env = os.environ if environ is None else environ
+    # Пустое значение — как незаданное (без предупреждения)
+    method = env.get("DIARIZATION_SPEAKER_COUNT_METHOD", "threshold").strip().lower() or "threshold"
+    if method not in HYBRID_SPEAKER_COUNT_METHODS:
+        logger.warning(
+            "Неверное DIARIZATION_SPEAKER_COUNT_METHOD=%r; использую 'threshold' (допустимо: %s)",
+            method,
+            ", ".join(HYBRID_SPEAKER_COUNT_METHODS),
+        )
+        method = "threshold"
+    return {
+        "method": method,
+        "threshold": _env_number(env, "DIARIZATION_SPEAKER_COUNT_THRESHOLD", 0.7, 0.3, 0.9),
+        "max_speakers": _env_number(env, "DIARIZATION_MAX_SPEAKERS", 8, 2, 16, cast=int),
+        "min_cluster_seconds": _env_number(env, "DIARIZATION_MIN_CLUSTER_SECONDS", 5.0, 0.0, 30.0),
+        "reliable_segment_seconds": _env_number(
+            env, "DIARIZATION_RELIABLE_SEGMENT_SECONDS", 2.0, 0.5, 5.0
+        ),
+    }
+
+
+_HYBRID_SETTINGS = _hybrid_settings()
+HYBRID_SPEAKER_COUNT_METHOD: str = _HYBRID_SETTINGS["method"]
+HYBRID_SPEAKER_COUNT_THRESHOLD: float = _HYBRID_SETTINGS["threshold"]
+HYBRID_MAX_SPEAKERS: int = _HYBRID_SETTINGS["max_speakers"]
+HYBRID_MIN_CLUSTER_SECONDS: float = _HYBRID_SETTINGS["min_cluster_seconds"]
+HYBRID_RELIABLE_SEGMENT_SECONDS: float = _HYBRID_SETTINGS["reliable_segment_seconds"]
 HYBRID_LEGACY_SPEAKERS = 2
 
 # Минимальная длительность сегмента для построения эмбеддинга (секунды)

@@ -227,6 +227,11 @@ RTF всей диаризации ≈ 0,006; VAD — 3–8 % её времени
 | `DIARIZATION_MIN_CLUSTER_SECONDS` | `5.0` | |
 | `DIARIZATION_RELIABLE_SEGMENT_SECONDS` | `2.0` | |
 
+Неверное значение любого параметра числа спикеров (не парсится или вне диапазона из
+README) не роняет сервис и не ломает запросы: при старте пишется предупреждение и
+берётся умолчание — так же, как неизвестный `DIARIZATION_HYBRID_SEGMENTER` откатывается
+на порог тишины.
+
 Полный откат к прежнему поведению: `DIARIZATION_HYBRID_SEGMENTER=silence` +
 `DIARIZATION_SPEAKER_COUNT_METHOD=off`.
 

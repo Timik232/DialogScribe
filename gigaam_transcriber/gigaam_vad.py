@@ -12,7 +12,7 @@ plain ``torch`` and loads the ORIGINAL ``state_dict`` unchanged
 
 Fidelity guards:
 * ``tests/test_gigaam_vad.py`` — golden probabilities for a fixed input;
-* ``scripts/dev/check_gigaam_vad_parity.py`` — compares against the upstream
+* ``tools/gigaam_vad_parity.py`` — compares against the upstream
   package on real audio when it is installed.
 
 Reference implementation (MIT): https://github.com/salute-developers/GigaAM
@@ -276,7 +276,7 @@ def load_vad_state_dict(checkpoint: Path | str) -> dict[str, torch.Tensor]:
     Accepts either the repackaged ``gigaam_vad_v4.pt`` (flat ``state_dict`` mapping) or
     any mapping with a ``state_dict`` entry.  The upstream ``.ckpt`` itself carries an
     ``omegaconf.DictConfig`` and is NOT loadable here on purpose — repackage it with
-    ``scripts/dev/pack_gigaam_vad.py``.
+    ``tools/gigaam_vad_pack.py``.
     """
     payload = torch.load(str(checkpoint), map_location="cpu", weights_only=True)
     state_dict = payload.get("state_dict", payload) if isinstance(payload, dict) else None

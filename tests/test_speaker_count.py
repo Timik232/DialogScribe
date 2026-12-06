@@ -5,7 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from gigaam_transcriber.speaker_count import (
+# scikit-learn нет в CI-образе python (requirements.dev.txt без torch/sklearn):
+# пропускаем модуль, а не роняем коллекцию — как torch-тесты ниже по списку.
+pytest.importorskip("sklearn", reason="scikit-learn is not installed")
+
+from gigaam_transcriber.speaker_count import (  # noqa: E402
     agglomerative_labels,
     assign_speakers,
     estimate_speaker_count,
