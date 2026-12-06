@@ -166,9 +166,13 @@ def assign_speakers(
         centroids = _row_normalize(
             np.stack([unit[labels == c].mean(axis=0) for c in range(n_found)])
         )
-        merged = _merge_small_clusters(labels.copy(), centroids, durations, min_cluster_seconds)
+        # Only the clustered (reliable) phrases take part: the not yet assigned ones carry
+        # the placeholder -1 and are neither a cluster nor part of any cluster's time.
+        merged = _merge_small_clusters(
+            labels[mask].copy(), centroids, durations[mask], min_cluster_seconds
+        )
         n_found = int(merged.max()) + 1
-        labels = merged
+        labels[mask] = merged
     if n_found == 1:
         return np.zeros(len(unit), dtype=int)
     centroids = _row_normalize(np.stack([unit[labels == c].mean(axis=0) for c in range(n_found)]))

@@ -12,7 +12,8 @@ compute DER / speaker-count errors on a 10 ms grid.
     python diar_eval.py embed --root <diar_eval dir> --cache emb.pkl [--splits dev,test,ami]
     python diar_eval.py score --root <diar_eval dir> --cache emb.pkl --out results.jsonl
 
-Environment: ``DS_REPO`` points at the DialogScribe checkout (default: the hybrid worktree).
+Environment: ``DS_REPO`` points at the DialogScribe checkout (default: the checkout this
+file lives in).
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from pathlib import Path
 warnings.filterwarnings("ignore")
 os.environ.setdefault("OMP_NUM_THREADS", "8")
 
-DS_REPO = Path(os.environ.get("DS_REPO", str(Path.home() / "github/DialogScribe-hybrid-vad")))
+DS_REPO = Path(os.environ.get("DS_REPO", str(Path(__file__).resolve().parents[2])))
 sys.path.insert(0, str(DS_REPO))
 
 import numpy as np  # noqa: E402

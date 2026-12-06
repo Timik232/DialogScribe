@@ -338,3 +338,24 @@ def test_empty_segmenter_means_default() -> None:
         timeout=60,
     )
     assert result.stdout.strip() == "gigaam_vad"
+
+
+def test_blank_segmenter_argument_means_default(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``segmenter="  "`` used to select the silence splitter with a confusing warning."""
+
+    class _Never:
+        def split_by_silence(self, path: object) -> list[tuple[float, float]]:
+            raise AssertionError("the silence splitter must not be called")
+
+    monkeypatch.setattr(segmentation_module, "HYBRID_SEGMENTER", "gigaam_vad")
+    monkeypatch.setattr(
+        segmentation_module, "gigaam_vad_segments", lambda *args, **kwargs: [(0.0, 1.0)]
+    )
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.segmentation"):
+        segments = segmentation_module.hybrid_speech_segments(
+            "x.wav", cast(segmentation_module.AudioProcessor, _Never()), segmenter="  "
+        )
+    assert segments == [(0.0, 1.0)]
+    assert not caplog.records

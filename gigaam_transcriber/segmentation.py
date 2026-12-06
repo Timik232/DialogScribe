@@ -73,7 +73,8 @@ def hybrid_speech_segments(
     segmenter: str | None = None,
 ) -> list[tuple[float, float]]:
     """Speech intervals for hybrid diarization according to ``segmenter`` (env by default)."""
-    segmenter = (segmenter or HYBRID_SEGMENTER).strip().lower()
+    # A blank argument means "not specified", exactly like a blank environment value.
+    segmenter = (segmenter or HYBRID_SEGMENTER).strip().lower() or HYBRID_SEGMENTER
     if segmenter == "gigaam_vad":
         try:
             segments = gigaam_vad_segments(audio_path, device=device)

@@ -15,7 +15,9 @@ The original `.ckpt` wraps the tensors in an `omegaconf.DictConfig`, which
 the service loads it without unpickling arbitrary objects and without the
 `gigaam` package (hydra/omegaconf/onnxruntime pins). The inference graph is
 re-implemented in `gigaam_transcriber/gigaam_vad.py` and reproduces the upstream
-probabilities bit-exactly on the reference sample (8189 steps, max |Δ| = 0).
+probabilities to the last float32 bit (max |Δp| ≤ 4·10⁻⁷; the exact value depends on
+the torch build and the thread count); the speech intervals are identical for all six
+threshold settings of `tools/gigaam_vad_parity.py`.
 
 Regenerate / verify:
 

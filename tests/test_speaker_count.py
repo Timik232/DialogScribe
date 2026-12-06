@@ -93,6 +93,21 @@ def test_assign_speakers_attaches_short_segments_to_centroids() -> None:
     assert labels[len(reliable)] == labels[0] and labels[len(reliable) + 1] == labels[6]
 
 
+def test_assign_speakers_merge_ignores_the_unassigned_placeholder() -> None:
+    """With a cluster floor the not yet assigned (-1) phrases are neither a cluster nor cluster time."""
+    eye = np.eye(3)
+    a, b = eye[0], eye[1]
+    c = np.array([0.0, 1.0, 0.35])
+    c /= np.linalg.norm(c)  # close to B, but only 2 s long
+    embeddings = np.array([a, b, c, a, a])  # A 15 s, B 15 s, C 2 s, then two short A phrases
+    durations = np.array([15.0, 15.0, 2.0, 1.0, 1.0])
+    labels = assign_speakers(
+        embeddings, durations, 3, reliable=durations >= 2.0, min_cluster_seconds=5.0
+    )
+    assert labels[2] == labels[1]  # C was folded into its most similar big cluster
+    assert labels[3] == labels[4] == labels[0]  # the short A phrases stay with A
+
+
 def test_assign_speakers_degenerate_inputs() -> None:
     embeddings = _clusters(3, per_cluster=2, seed=2)
     durations = np.full(6, 3.0)

@@ -4,10 +4,9 @@
 
 The reference turns of every file are clustered with the true number of speakers
 (``oracleK`` of ``diar_eval.py score``), so the phrase boundaries are exact and only
-the speaker assignment can be wrong.  A cluster's purity is the share of its time that
-belongs to its dominant reference speaker; time inside overlapping turns counts for
-each of the speakers.  Clusters are listed by total time, the largest first, and then
-in order of first appearance.
+the speaker assignment can be wrong.  A cluster's purity is the share of its phrase
+time covered by the turns of its dominant reference speaker.  Clusters are listed by
+order of first appearance, then by total time.
 """
 
 import argparse
@@ -19,7 +18,8 @@ from pathlib import Path
 
 os.environ.setdefault("OMP_NUM_THREADS", "8")
 
-DS_REPO = Path(os.environ.get("DS_REPO", str(Path.home() / "github/DialogScribe-hybrid-vad")))
+# The DialogScribe checkout this file lives in; DS_REPO overrides it.
+DS_REPO = Path(os.environ.get("DS_REPO", str(Path(__file__).resolve().parents[2])))
 sys.path.insert(0, str(DS_REPO))
 
 import numpy as np  # noqa: E402
@@ -36,19 +36,28 @@ def cluster_purity(
     labels: list[int],
     reference: list[tuple[float, float, str]],
 ) -> dict[int, float]:
-    """``{cluster: purity}``; the denominator is the cluster's attributed speech time."""
-    seconds_by = defaultdict(float)
+    """``{cluster: purity}``: the dominant speaker's share of the cluster's phrase time.
+
+    The numerator is the time the cluster's phrases overlap with that speaker's turns.
+    Overlapping reference speech is credited to every active speaker, so the shares of
+    all speakers of a cluster may add up to more than 100 %.
+    """
+    overlap_by = defaultdict(float)  # (cluster, speaker) -> speech time they share
+    phrase_time: dict[int, float] = defaultdict(float)
     for (start, end), label in zip(segments, labels, strict=False):
+        phrase_time[label] += end - start
         for ref_start, ref_end, speaker in reference:
             overlap = min(end, ref_end) - max(start, ref_start)
             if overlap > 0:
-                seconds_by[(label, speaker)] += overlap
-    totals: dict[int, float] = defaultdict(float)
+                overlap_by[(label, speaker)] += overlap
     dominant: dict[int, float] = defaultdict(float)
-    for (label, _speaker), seconds in seconds_by.items():
-        totals[label] += seconds
+    for (label, _speaker), seconds in overlap_by.items():
         dominant[label] = max(dominant[label], seconds)
-    return {cluster: dominant[cluster] / totals[cluster] for cluster in totals}
+    return {
+        cluster: dominant[cluster] / phrase_time[cluster]
+        for cluster in phrase_time
+        if phrase_time[cluster] > 0
+    }
 
 
 def main() -> int:
