@@ -32,7 +32,10 @@ SPEAKER_UNKNOWN = "SPEAKER_UNKNOWN"
 #   (порог тишины pydub, прежнее поведение);
 # DIARIZATION_SPEAKER_COUNT_METHOD: threshold | eigengap | off (всегда 2 спикера,
 #   прежнее поведение) — применяется, только когда num_speakers не задан.
-HYBRID_SEGMENTER = os.getenv("DIARIZATION_HYBRID_SEGMENTER", "gigaam_vad").strip().lower()
+# Пустое DIARIZATION_HYBRID_SEGMENTER — как незаданное.
+HYBRID_SEGMENTER = (
+    os.getenv("DIARIZATION_HYBRID_SEGMENTER", "gigaam_vad").strip().lower() or "gigaam_vad"
+)
 HYBRID_SPEAKER_COUNT_METHODS = ("threshold", "eigengap", "off")
 
 
@@ -755,10 +758,10 @@ class HybridDiarization:
     
     def _embed_segments(
         self,
-        speech_segments: List[Tuple[float, float]],
+        speech_segments: list[tuple[float, float]],
         waveform: Any,
         target_sr: int = 16000,
-    ) -> List[Tuple[int, Tuple[float, float], Any]]:
+    ) -> list[tuple[int, tuple[float, float], Any]]:
         """
         Эмбеддинги сегментов: записи (исходный индекс, сегмент, эмбеддинг).
 

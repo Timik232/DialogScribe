@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from gigaam_transcriber.diarization import SPEAKER_UNKNOWN, HybridDiarization, _
 torch = pytest.importorskip("torch")
 
 SAMPLE_RATE = 16000
+SPEECH_FIXTURE = Path(__file__).parent / "fixtures" / "vad_speech_4s.wav"
 
 
 class _PatternEmbeddingModel:
@@ -164,7 +166,9 @@ def test_segmentation_dispatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert processor.calls == 3  # VAD failure falls back to the silence splitter
 
 
-def test_real_vad_on_synthetic_file(tmp_path: Path) -> None:
+def test_tone_file_gives_no_vad_segments(tmp_path: Path) -> None:
+    """A pure tone is not speech: the file-level entry point returns nothing for it
+    (the real-speech positive control is in test_gigaam_vad.py)."""
     import soundfile as sf
 
     from gigaam_transcriber.gigaam_vad import release_vad_cache
@@ -172,9 +176,25 @@ def test_real_vad_on_synthetic_file(tmp_path: Path) -> None:
 
     # 3 s of a tone followed by 1 s of digital silence
     torch.manual_seed(0)
-    speech = 0.3 * torch.sin(2 * torch.pi * 140.0 * torch.arange(0, 3.0, 1 / SAMPLE_RATE))
+    tone = 0.3 * torch.sin(2 * torch.pi * 140.0 * torch.arange(0, 3.0, 1 / SAMPLE_RATE))
     path = tmp_path / "probe.wav"
-    sf.write(str(path), torch.cat([speech, torch.zeros(SAMPLE_RATE)]).numpy(), SAMPLE_RATE)
-    segments = gigaam_vad_segments(path)
-    assert all(0.0 <= start < end <= 4.0 for start, end in segments)
+    sf.write(str(path), torch.cat([tone, torch.zeros(SAMPLE_RATE)]).numpy(), SAMPLE_RATE)
+    assert gigaam_vad_segments(path) == []
     release_vad_cache()
+
+
+def test_default_segmenter_runs_the_vad_on_a_speech_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the default segmenter a real speech file goes through the VAD, not the silence splitter."""
+    from gigaam_transcriber import segmentation
+    from gigaam_transcriber.gigaam_vad import release_vad_cache
+
+    class _Never:
+        def split_by_silence(self, path: object) -> list[tuple[float, float]]:
+            raise AssertionError("the silence splitter must not be called")
+
+    monkeypatch.setattr(segmentation, "HYBRID_SEGMENTER", "gigaam_vad")
+    silence = cast(segmentation.AudioProcessor, _Never())
+    try:
+        assert segmentation.hybrid_speech_segments(SPEECH_FIXTURE, silence) == [(0.0, 4.0)]
+    finally:
+        release_vad_cache()

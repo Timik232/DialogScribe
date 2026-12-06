@@ -41,6 +41,10 @@ N_MELS = 64
 SUBSAMPLING = 4
 WINDOW_SECONDS = 10.0
 BATCH_WINDOWS = 32
+# Log-mel is computed per block of this many seconds: the whole-file STFT costs about
+# 1.1 GB of transient memory per hour of audio (peak RSS 1545 MB at one hour, 770 MB
+# with blocks; measured on CPU with four threads).
+FEATURIZE_SECONDS: float = 600.0
 STEP_SECONDS: float = HOP_LENGTH * SUBSAMPLING / SAMPLE_RATE  # 0.04 s
 WINDOW_FRAMES: int = round(WINDOW_SECONDS * SAMPLE_RATE / (HOP_LENGTH * SUBSAMPLING)) * SUBSAMPLING
 
@@ -360,7 +364,7 @@ class GigaAMVAD:
         wave = audio.detach().to(self.device, torch.float32).reshape(-1)
         if wave.numel() < N_FFT:
             return torch.empty(0, dtype=torch.float32)
-        features = self.model.preprocessor.featurizer[0](wave[None])  # (1, n_mels, frames)
+        features = self._log_mel(wave)  # (1, n_mels, frames), as the whole-file featurizer
         frames = features.shape[-1]
         complete, tail_frames = divmod(frames, WINDOW_FRAMES)
         probs: list[torch.Tensor] = []
@@ -374,6 +378,28 @@ class GigaAMVAD:
             # the tail runs as one short sequence, exactly as upstream does
             probs.append(torch.sigmoid(self._forward(tail))[0])
         return torch.cat(probs).float().cpu() if probs else torch.empty(0)
+
+    def _log_mel(self, wave: torch.Tensor, block_samples: int | None = None) -> torch.Tensor:
+        """Log-mel features ``(1, n_mels, frames)``, computed block by block.
+
+        Blocks are cut on the hop grid and each one carries ``N_FFT - HOP_LENGTH``
+        extra samples for its last frames, so the result equals the whole-file
+        computation up to float32 rounding (the FFT is not bit-invariant to the batch
+        length: |diff| <= 1e-6 on log-mel).  The transient buffers no longer grow with
+        the recording length.
+        """
+        featurizer = self.model.preprocessor.featurizer[0]
+        block = int(block_samples or FEATURIZE_SECONDS * SAMPLE_RATE)
+        total = wave.numel()
+        if total <= block + N_FFT - HOP_LENGTH:
+            return featurizer(wave[None])
+        parts: list[torch.Tensor] = []
+        for start in range(0, total, block):
+            chunk = wave[start : start + block + N_FFT - HOP_LENGTH]
+            if chunk.numel() < N_FFT:  # a tail shorter than one window has no frames
+                break
+            parts.append(featurizer(chunk[None]))
+        return torch.cat(parts, dim=-1)
 
     def _forward(self, features: torch.Tensor) -> torch.Tensor:
         return self.model.head(self.model.encoder(features))

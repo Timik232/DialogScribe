@@ -66,14 +66,64 @@ def test_vad_golden_probabilities() -> None:
     assert (probs - reference).abs().max().item() < 1e-4
 
 
-def test_vad_real_speech_fixture() -> None:
-    """The reference sample must yield speech in the voiced part and none in silence."""
+def test_vad_silence_and_a_pure_tone_are_not_speech() -> None:
+    """Digital silence and a pure tone (not speech) give no segments at all."""
     vad = gigaam_vad.GigaAMVAD(device="cpu")
-    silence = torch.zeros(1, 2 * gigaam_vad.SAMPLE_RATE)
+    silence = torch.zeros(2 * gigaam_vad.SAMPLE_RATE)
     assert not vad.speech_segments(silence)
-    speech = torch.sin(2 * torch.pi * 140.0 * torch.arange(0, 3.0, 1 / gigaam_vad.SAMPLE_RATE))
-    segments = vad.speech_segments(speech, min_silence_seconds=0.3)
-    assert all(0.0 <= start < end <= 3.0 for start, end in segments)
+    tone = torch.sin(2 * torch.pi * 140.0 * torch.arange(0, 3.0, 1 / gigaam_vad.SAMPLE_RATE))
+    probs = vad.speech_probs(tone)
+    assert probs.shape == (75,)  # 3 s on the 40 ms grid
+    assert float(probs.max()) < 0.5
+    assert vad.speech_segments(tone, min_silence_seconds=0.3) == []
+
+
+def test_vad_detects_real_speech_and_ignores_the_silent_tail(tmp_path: Path) -> None:
+    """Positive control: a real 4 s speech clip must be detected, also before digital silence.
+
+    The golden and tone tests only show that non-speech scores low; without this test
+    a model that never fires would pass the whole file.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    from gigaam_transcriber import segmentation
+
+    wave, sample_rate = sf.read(FIXTURES / "vad_speech_4s.wav", dtype="float32")
+    assert sample_rate == gigaam_vad.SAMPLE_RATE
+    vad = gigaam_vad.GigaAMVAD(device="cpu")
+    assert vad.speech_segments(torch.from_numpy(wave)) == [(0.0, 4.0)]
+
+    padded = np.concatenate([wave, np.zeros(2 * sample_rate, dtype="float32")])
+    path = tmp_path / "speech_then_silence.wav"
+    sf.write(str(path), padded, sample_rate, subtype="PCM_16")
+    segments = segmentation.gigaam_vad_segments(path)  # the production parameters
+    assert segments, "speech must survive two seconds of digital silence after it"
+    speech = sum(end - start for start, end in segments)
+    assert speech >= 3.8
+    assert max(end for _, end in segments) <= 4.0 + segmentation.VAD_PAD_SECONDS + 0.05
+
+
+def test_log_mel_blocks_match_the_whole_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Featurization in blocks (the memory bound for long recordings) must equal the whole-file one.
+
+    Not bit-identical: the FFT is not invariant to the batch length, so single frames
+    differ in the last float32 bit (|diff| <= 5e-7 on log-mel).
+    """
+    vad = gigaam_vad.GigaAMVAD(device="cpu")
+    generator = torch.Generator().manual_seed(7)
+    wave = torch.randn(5 * gigaam_vad.SAMPLE_RATE, generator=generator) * 0.1  # 499 frames
+    featurizer = vad.model.preprocessor.featurizer[0]
+    reference = featurizer(wave[None])
+    assert reference.shape[-1] == 1 + (wave.numel() - gigaam_vad.N_FFT) // gigaam_vad.HOP_LENGTH
+    for block_frames in (1, 7, 200, 249, 250, 499, 500, 501):
+        chunked = vad._log_mel(wave, block_samples=block_frames * gigaam_vad.HOP_LENGTH)
+        assert chunked.shape == reference.shape, block_frames
+        assert (chunked - reference).abs().max().item() < 1e-5, block_frames
+    # the whole pipeline with a two-second block instead of the ten-minute default
+    probs = vad.speech_probs(wave)
+    monkeypatch.setattr(gigaam_vad, "FEATURIZE_SECONDS", 2.0)
+    assert torch.allclose(vad.speech_probs(wave), probs, rtol=0, atol=1e-5)
 
 
 def test_packaged_checkpoint_is_hash_pinned(

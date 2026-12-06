@@ -19,17 +19,25 @@ import os
 from pathlib import Path
 
 from .audio_processor import AudioProcessor
-from .diarization import HYBRID_SEGMENTER
+from .diarization import HYBRID_SEGMENTER, _env_number
 
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 VAD_THRESHOLD = 0.5
 VAD_NEG_THRESHOLD = 0.35
-VAD_MIN_SPEECH_SECONDS = float(os.getenv("DIARIZATION_VAD_MIN_SPEECH_SECONDS", "0.25"))
-VAD_MIN_SILENCE_SECONDS = float(os.getenv("DIARIZATION_VAD_MIN_SILENCE_SECONDS", "0.5"))
-VAD_PAD_SECONDS = float(os.getenv("DIARIZATION_VAD_PAD_SECONDS", "0.3"))
-VAD_MAX_SEGMENT_SECONDS = float(os.getenv("DIARIZATION_VAD_MAX_SEGMENT_SECONDS", "15.0"))
+# Validated like the speaker-count settings (ranges as in the README): a typo or a value
+# out of range is logged once at import and replaced by the default, empty means unset.
+VAD_MIN_SPEECH_SECONDS = _env_number(
+    os.environ, "DIARIZATION_VAD_MIN_SPEECH_SECONDS", 0.25, 0.05, 2.0
+)
+VAD_MIN_SILENCE_SECONDS = _env_number(
+    os.environ, "DIARIZATION_VAD_MIN_SILENCE_SECONDS", 0.5, 0.1, 3.0
+)
+VAD_PAD_SECONDS = _env_number(os.environ, "DIARIZATION_VAD_PAD_SECONDS", 0.3, 0.0, 1.0)
+VAD_MAX_SEGMENT_SECONDS = _env_number(
+    os.environ, "DIARIZATION_VAD_MAX_SEGMENT_SECONDS", 15.0, 3.0, 60.0
+)
 
 
 def gigaam_vad_segments(
@@ -68,7 +76,7 @@ def hybrid_speech_segments(
     segmenter = (segmenter or HYBRID_SEGMENTER).strip().lower()
     if segmenter == "gigaam_vad":
         try:
-            return gigaam_vad_segments(audio_path, device=device)
+            segments = gigaam_vad_segments(audio_path, device=device)
         except Exception as exc:  # noqa: BLE001 - any front-end failure falls back
             # One bounded line: a strict-load failure lists every missing key (~10 KB)
             logger.warning(
@@ -76,6 +84,26 @@ def hybrid_speech_segments(
                 type(exc).__name__,
                 " ".join(str(exc).split())[:300],
             )
+        else:
+            if segments:
+                return segments
+            # No failure, but no speech either: audio the neural VAD scores below 0.5
+            # everywhere must not silently produce an empty transcript.
+            logger.warning(
+                "GigaAM VAD found no speech in %s; falling back to the silence splitter",
+                Path(audio_path).name,
+            )
+            try:
+                return audio_processor.split_by_silence(audio_path)
+            except Exception as exc:  # noqa: BLE001 - the front end must not fail diarization
+                # Digital silence: the level splitter divides by zero (as on master, where
+                # the request fails) — here it means "nothing to transcribe" instead.
+                logger.warning(
+                    "Silence splitter failed too (%s: %s); no speech segments",
+                    type(exc).__name__,
+                    " ".join(str(exc).split())[:300],
+                )
+                return []
     elif segmenter != "silence":
         logger.warning(
             "Unknown DIARIZATION_HYBRID_SEGMENTER=%r; using the silence splitter", segmenter
