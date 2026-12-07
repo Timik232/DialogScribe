@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,6 +26,77 @@ SPEECHBRAIN_EMBEDDING_REVISION = "speechbrain/spkrec-ecapa-voxceleb"
 # Метка спикера для сегментов, которым нельзя детерминированно
 # назначить соседа после кластеризации
 SPEAKER_UNKNOWN = "SPEAKER_UNKNOWN"
+
+# Гибридная диаризация: сегментация и оценка числа спикеров.
+# DIARIZATION_HYBRID_SEGMENTER: gigaam_vad (нейронный VAD GigaAM v4) | silence
+#   (порог тишины pydub, прежнее поведение);
+# DIARIZATION_SPEAKER_COUNT_METHOD: threshold | eigengap | off (всегда 2 спикера,
+#   прежнее поведение) — применяется, только когда num_speakers не задан.
+# Пустое DIARIZATION_HYBRID_SEGMENTER — как незаданное.
+HYBRID_SEGMENTER = (
+    os.getenv("DIARIZATION_HYBRID_SEGMENTER", "gigaam_vad").strip().lower() or "gigaam_vad"
+)
+HYBRID_SPEAKER_COUNT_METHODS = ("threshold", "eigengap", "off")
+
+
+def _env_number(
+    environ: Mapping[str, str],
+    name: str,
+    default: float,
+    low: float,
+    high: float,
+    cast: Callable[[str], Any] = float,
+) -> Any:
+    """Число из окружения; пустое значение — как незаданное, всё, что не парсится или
+    вне ``[low, high]`` (диапазоны — как в README), логируется один раз при импорте и
+    заменяется умолчанием."""
+    raw = environ.get(name, "")
+    try:
+        value = cast(raw.strip() or str(default))
+    except ValueError:
+        logger.warning("Неверное %s=%r; использую %s", name, raw, default)
+        return default
+    if not low <= value <= high:
+        logger.warning("%s=%s вне диапазона [%s, %s]; использую %s", name, value, low, high, default)
+        return default
+    return value
+
+
+def _hybrid_settings(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Параметры автоматического числа спикеров из окружения.
+
+    Опечатка в любом из них не должна ронять сервис при старте и не должна ломать
+    каждый запрос гибридной диаризации: как и неизвестный
+    ``DIARIZATION_HYBRID_SEGMENTER``, такое значение заменяется умолчанием.
+    """
+    env = os.environ if environ is None else environ
+    # Пустое значение — как незаданное (без предупреждения)
+    method = env.get("DIARIZATION_SPEAKER_COUNT_METHOD", "threshold").strip().lower() or "threshold"
+    if method not in HYBRID_SPEAKER_COUNT_METHODS:
+        logger.warning(
+            "Неверное DIARIZATION_SPEAKER_COUNT_METHOD=%r; использую 'threshold' (допустимо: %s)",
+            method,
+            ", ".join(HYBRID_SPEAKER_COUNT_METHODS),
+        )
+        method = "threshold"
+    return {
+        "method": method,
+        "threshold": _env_number(env, "DIARIZATION_SPEAKER_COUNT_THRESHOLD", 0.7, 0.3, 0.9),
+        "max_speakers": _env_number(env, "DIARIZATION_MAX_SPEAKERS", 8, 2, 16, cast=int),
+        "min_cluster_seconds": _env_number(env, "DIARIZATION_MIN_CLUSTER_SECONDS", 5.0, 0.0, 30.0),
+        "reliable_segment_seconds": _env_number(
+            env, "DIARIZATION_RELIABLE_SEGMENT_SECONDS", 2.0, 0.5, 5.0
+        ),
+    }
+
+
+_HYBRID_SETTINGS = _hybrid_settings()
+HYBRID_SPEAKER_COUNT_METHOD: str = _HYBRID_SETTINGS["method"]
+HYBRID_SPEAKER_COUNT_THRESHOLD: float = _HYBRID_SETTINGS["threshold"]
+HYBRID_MAX_SPEAKERS: int = _HYBRID_SETTINGS["max_speakers"]
+HYBRID_MIN_CLUSTER_SECONDS: float = _HYBRID_SETTINGS["min_cluster_seconds"]
+HYBRID_RELIABLE_SEGMENT_SECONDS: float = _HYBRID_SETTINGS["reliable_segment_seconds"]
+HYBRID_LEGACY_SPEAKERS = 2
 
 # Минимальная длительность сегмента для построения эмбеддинга (секунды)
 MIN_EMBEDDING_SEGMENT_SECONDS = 0.5
@@ -95,9 +167,19 @@ class _DiarizationModelCache:
 _model_cache = _DiarizationModelCache()
 
 
-def release_diarization_models() -> List[CacheKey]:
-    """Освободить все закэшированные модели диаризации (идемпотентно)."""
-    released = _model_cache.release()
+def release_diarization_models() -> list[CacheKey | str]:
+    """Освободить все закэшированные модели диаризации (идемпотентно).
+
+    Возвращает список освобождённого: ключи кэша эмбеддингов — кортежами,
+    GigaAM VAD — строками ``gigaam_vad:<путь>@<устройство>``.
+    """
+    released: list[CacheKey | str] = list(_model_cache.release())
+    try:
+        from .gigaam_vad import release_vad_cache
+    except ImportError:  # torch не установлен — VAD и так не мог быть загружен
+        pass
+    else:
+        released.extend(release_vad_cache())
     if released:
         logger.info("Модели диаризации освобождены из кэша: %s", released)
     return released
@@ -572,8 +654,14 @@ class HybridDiarization:
         """
         try:
             import numpy as np
-            from sklearn.cluster import AgglomerativeClustering
             import torchaudio
+
+            from .speaker_count import (
+                agglomerative_labels,
+                assign_speakers,
+                estimate_speaker_count,
+                renumber_by_first_appearance,
+            )
         except ImportError as e:
             raise DiarizationError(
                 "Не установлены зависимости для гибридной диаризации. "
@@ -581,7 +669,11 @@ class HybridDiarization:
                 cause=e
             )
         
-        num_speakers = num_speakers or self.num_clusters or 2
+        # Не задано — число спикеров оценивается по эмбеддингам; метод ``off``
+        # сохраняет прежнее поведение (всегда 2 кластера)
+        num_speakers = num_speakers or self.num_clusters
+        if num_speakers is None and HYBRID_SPEAKER_COUNT_METHOD == "off":
+            num_speakers = HYBRID_LEGACY_SPEAKERS
         
         # Загружаем аудио
         waveform, sr = torchaudio.load(str(audio_path))
@@ -594,24 +686,7 @@ class HybridDiarization:
             resampler = torchaudio.transforms.Resample(sr, target_sr)
             waveform = resampler(waveform)
         
-        # Явные записи (исходный индекс, сегмент, эмбеддинг): короткие
-        # сегменты пропускаются, но их индексы не смешиваются с эмбеддингами
-        records = []
-        model = self._get_embedding_model()
-        
-        for index, (start, end) in enumerate(speech_segments):
-            start_sample = int(start * target_sr)
-            end_sample = int(end * target_sr)
-            segment = waveform[:, start_sample:end_sample]
-            
-            if segment.shape[1] < target_sr * MIN_EMBEDDING_SEGMENT_SECONDS:
-                continue
-            
-            # Инференс общей модели сериализуется локом кэша; результат
-            # фиксируется в локальной переменной до освобождения лока
-            with _model_cache.inference_lock(self._cache_key()):
-                embedding = model.encode_batch(segment)
-            records.append((index, (start, end), embedding.squeeze().cpu().numpy()))
+        records = self._embed_segments(speech_segments, waveform, target_sr)
         
         if len(records) < 2:
             # Недостаточно сегментов для кластеризации
@@ -622,14 +697,45 @@ class HybridDiarization:
         
         # Кластеризация
         embeddings = np.array([record[2] for record in records])
-        n_clusters = min(num_speakers, len(embeddings))
-        
-        clustering = AgglomerativeClustering(
-            n_clusters=n_clusters,
-            metric='cosine',
-            linkage='average'
-        )
-        labels = clustering.fit_predict(embeddings)
+        durations = np.array([record[1][1] - record[1][0] for record in records])
+
+        if num_speakers is not None:
+            n_clusters = min(num_speakers, len(embeddings))
+            labels = agglomerative_labels(embeddings, n_clusters)
+            logger.info(
+                "Гибридная диаризация: сегментов=%d, с эмбеддингами=%d, спикеров=%d (задано)",
+                len(speech_segments), len(embeddings), n_clusters,
+            )
+        else:
+            reliable = durations >= HYBRID_RELIABLE_SEGMENT_SECONDS
+            # Число спикеров считается по тем же фразам, что кластеризуются: короткие фразы
+            # не участвуют ни там, ни там — их эмбеддинги шумные и на реальных встречах
+            # дают лишние кластеры. Если надёжных фраз меньше двух — берём все.
+            if reliable.sum() >= 2:
+                count_embeddings, count_durations = embeddings[reliable], durations[reliable]
+            else:
+                count_embeddings, count_durations = embeddings, durations
+            n_speakers, _ = estimate_speaker_count(
+                count_embeddings,
+                count_durations,
+                max_speakers=HYBRID_MAX_SPEAKERS,
+                min_cluster_seconds=HYBRID_MIN_CLUSTER_SECONDS,
+                method=HYBRID_SPEAKER_COUNT_METHOD,
+                threshold=HYBRID_SPEAKER_COUNT_THRESHOLD,
+            )
+            labels = assign_speakers(
+                embeddings,
+                durations,
+                n_speakers,
+                reliable=reliable,
+            )
+            logger.info(
+                "Гибридная диаризация: сегментов=%d, с эмбеддингами=%d, спикеров=%d "
+                "(оценено, метод=%s)",
+                len(speech_segments), len(embeddings), n_speakers, HYBRID_SPEAKER_COUNT_METHOD,
+            )
+        # «Спикер №1» — тот, кто говорит первым; id кластеров AHC произвольны
+        labels = renumber_by_first_appearance(np.asarray(labels))
         
         # Метки применяются ТОЛЬКО к записям с эмбеддингами
         labeled_speakers = {
@@ -650,6 +756,38 @@ class HybridDiarization:
         
         return result
     
+    def _embed_segments(
+        self,
+        speech_segments: list[tuple[float, float]],
+        waveform: Any,
+        target_sr: int = 16000,
+    ) -> list[tuple[int, tuple[float, float], Any]]:
+        """
+        Эмбеддинги сегментов: записи (исходный индекс, сегмент, эмбеддинг).
+
+        Короткие сегменты (< MIN_EMBEDDING_SEGMENT_SECONDS) пропускаются, но их
+        индексы не смешиваются с эмбеддингами.  Используется и diarize(), и
+        измерением качества (tools/diar_eval).
+        """
+        records = []
+        model = self._get_embedding_model()
+
+        for index, (start, end) in enumerate(speech_segments):
+            start_sample = int(start * target_sr)
+            end_sample = int(end * target_sr)
+            segment = waveform[:, start_sample:end_sample]
+
+            if segment.shape[1] < target_sr * MIN_EMBEDDING_SEGMENT_SECONDS:
+                continue
+
+            # Инференс общей модели сериализуется локом кэша; результат
+            # фиксируется в локальной переменной до освобождения лока
+            with _model_cache.inference_lock(self._cache_key()):
+                embedding = model.encode_batch(segment)
+            records.append((index, (start, end), embedding.squeeze().cpu().numpy()))
+
+        return records
+
     @staticmethod
     def _nearest_labeled_speaker(
         start: float,

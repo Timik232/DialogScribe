@@ -46,6 +46,7 @@ from .exceptions import (
 )
 from .formatters import save_result
 from .segment_merger import MergeConfig, SegmentMerger
+from .segmentation import hybrid_speech_segments
 
 logger = logging.getLogger(__name__)
 
@@ -446,7 +447,7 @@ class GigaAMTranscriber:
             speech_segments = (
                 [(s.start, s.end) for s in base_segments]
                 if base_segments
-                else self.audio_processor.split_by_silence(audio_path)
+                else hybrid_speech_segments(audio_path, self.audio_processor)
             )
             return hybrid.diarize(
                 audio_path,

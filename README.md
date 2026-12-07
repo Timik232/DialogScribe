@@ -183,8 +183,20 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `LIVE_ASR_MIN_SEGMENT_MS` | Только `pauses`: минимальная длина куска для коммита по паузе (500–5000) | `2000` |
 | `LIVE_ASR_MAX_SEGMENT_MS` | Только `pauses`: потолок буфера, кусок фиксируется и без паузы (3000–15000) | `8000` |
 | `LIVE_ASR_MIN_RANGE_DB` | Только `pauses`: минимальный разброс громкого и тихого для адаптивного порога (6–60) | `20` |
+| `DIARIZATION_HYBRID_SEGMENTER` | Чем гибридная диаризация (`hybrid`) режет звук на фразы: `gigaam_vad` — нейросетевой VAD GigaAM v4 (веса внутри образа, ничего не скачивает), `silence` — прежний порог тишины pydub | `gigaam_vad` |
+| `DIARIZATION_VAD_MIN_SPEECH_SECONDS` | `gigaam_vad`: минимальная длина фразы, более короткие отбрасываются (0.05–2) | `0.25` |
+| `DIARIZATION_VAD_MIN_SILENCE_SECONDS` | `gigaam_vad`: пауза, которая делит звук на фразы (0.1–3) | `0.5` |
+| `DIARIZATION_VAD_PAD_SECONDS` | `gigaam_vad`: насколько каждая фраза расширяется в обе стороны (0–1) | `0.3` |
+| `DIARIZATION_VAD_MAX_SEGMENT_SECONDS` | `gigaam_vad`: потолок длины фразы, более длинные режутся на равные части (3–60) | `15.0` |
+| `DIARIZATION_SPEAKER_COUNT_METHOD` | Как `hybrid` определяет число спикеров, когда оно не задано: `threshold` — кластеризация по косинусной дистанции до порога, `eigengap` — спектральный зазор, `off` — прежнее поведение, всегда 2 спикера | `threshold` |
+| `DIARIZATION_SPEAKER_COUNT_THRESHOLD` | `threshold`: дистанция, на которой кластеры перестают сливаться (0.3–0.9) | `0.7` |
+| `DIARIZATION_MAX_SPEAKERS` | Потолок числа спикеров при автоматической оценке (2–16) | `8` |
+| `DIARIZATION_MIN_CLUSTER_SECONDS` | Минимальная суммарная речь кластера, чтобы он считался отдельным спикером; короткие кластеры уходят ближайшему (0–30) | `5.0` |
+| `DIARIZATION_RELIABLE_SEGMENT_SECONDS` | Фразы не короче этой кластеризуются; более короткие получают метку ближайшего центра кластера (0.5–5) | `2.0` |
 
-Описание Live-потока и его ограничений: `docs/design/live-streaming.md`; контракт и настройка sidecar: `services/live-asr/README.md`; режим без sidecar (коммит по паузам): `docs/design/live-pause-commit.md`.
+Неверное значение любого из девяти параметров (четырёх `DIARIZATION_VAD_*` и пяти числа спикеров: не число или вне указанного диапазона) при старте логируется предупреждением и заменяется умолчанием — сервис не падает; пустое значение — как незаданное. Потолок `DIARIZATION_MAX_SPEAKERS` обязателен для обоих методов; если ни один кластер не набирает `DIARIZATION_MIN_CLUSTER_SECONDS`, разбиение сохраняется как есть.
+
+Описание Live-потока и его ограничений: `docs/design/live-streaming.md`; контракт и настройка sidecar: `services/live-asr/README.md`; режим без sidecar (коммит по паузам): `docs/design/live-pause-commit.md`; гибридная диаризация, VAD-сегментация и автоматическое число спикеров — измерения и калибровка: `docs/design/hybrid-diarization-quality.md`.
 
 ## Структура проекта
 

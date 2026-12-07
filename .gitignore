@@ -86,6 +86,8 @@ secrets.txt
 *.pth
 *.pt
 *.ckpt
+# vendored 5.4 MB GigaAM v4 VAD weights (tensor-only, sha256-pinned in gigaam_vad.py)
+!gigaam_transcriber/_weights/gigaam_vad_v4.pt
 *.safetensors
 *.onnx
 *.bin
@@ -97,6 +99,8 @@ models/
 checkpoints/
 pretrained_models/
 *.wav
+# 4 s of real speech (LibriSpeech test-clean, CC-BY 4.0): positive control for the VAD tests
+!tests/fixtures/*.wav
 *.mp3
 *.webm
 *.mp4
