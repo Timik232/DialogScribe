@@ -79,6 +79,7 @@ def _map_diarization(mode: str | None) -> str:
         "advanced": "pyannote",
         "hybrid": "hybrid",
         "pyannote": "pyannote",
+        "segments": "segments",
     }
     return mapping.get(mode or "none", "none")
 

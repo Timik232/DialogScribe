@@ -7,6 +7,7 @@ CLI интерфейс для GigaAM Transcriber.
     gigaam-transcribe meeting.mp4 -d pyannote --speakers 3 -o meeting.txt
     gigaam-transcribe interview.mp3 -d pyannote -f json -o interview.json
     gigaam-transcribe video.mp4 -f srt -o subtitles.srt
+    gigaam-transcribe lecture.wav -d segments      # таймкоды фраз, без спикеров
 """
 
 import os
@@ -94,9 +95,12 @@ class UnicodePathType(click.Path):
 @click.option(
     "-d",
     "--diarize",
-    type=click.Choice(["none", "pyannote", "hybrid"]),
+    type=click.Choice(["none", "segments", "pyannote", "hybrid"]),
     default="none",
-    help="Режим диаризации спикеров",
+    help=(
+        "Режим разметки: none — сплошной текст; segments — таймкоды фраз без спикеров; "
+        "pyannote / hybrid — диаризация"
+    ),
 )
 @click.option("--speakers", type=int, default=None, help="Ожидаемое количество спикеров")
 @click.option("--min-speakers", type=int, default=None, help="Минимальное количество спикеров")
@@ -177,8 +181,9 @@ def main(
     if not quiet:
         print_banner()
 
-    # Проверка HF_TOKEN для диаризации
-    if diarize != "none" and not os.getenv("HF_TOKEN"):
+    # Проверка HF_TOKEN: нужна только диаризация (pyannote/hybrid). Режим segments
+    # (таймкоды фраз без спикеров) работает без токена.
+    if diarize in ("pyannote", "hybrid") and not os.getenv("HF_TOKEN"):
         click.echo(
             click.style(
                 "⚠️  Предупреждение: HF_TOKEN не установлен. "
@@ -366,7 +371,7 @@ def format_duration(seconds: float) -> str:
 @click.command()
 @click.argument("input_files", nargs=-1, type=click.Path(exists=True))
 @click.option("-o", "--output-dir", type=click.Path(), help="Директория для результатов")
-@click.option("-d", "--diarize", type=click.Choice(["none", "pyannote", "hybrid"]), default="none")
+@click.option("-d", "--diarize", type=click.Choice(["none", "segments", "pyannote", "hybrid"]), default="none")
 @click.option(
     "-f",
     "--format",

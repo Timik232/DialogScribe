@@ -455,9 +455,17 @@ class GigaAMTranscriber:
                 num_speakers=kwargs.get("num_speakers"),
             )
 
+        if mode == "segments":
+            # Таймкоды фраз без спикеров: тот же сегментатор, что у hybrid
+            # (VAD → запасной сплиттер пауз), но без эмбеддингов и кластеризации.
+            return [
+                SpeakerSegment(start=start, end=end, speaker=None)
+                for start, end in hybrid_speech_segments(audio_path, self.audio_processor)
+            ]
+
         raise DiarizationError(
             f"Неизвестный режим диаризации: {mode!r} "
-            "(ожидается none/pyannote/hybrid)"
+            "(ожидается none/pyannote/hybrid/segments)"
         )
 
     def transcribe(
@@ -482,7 +490,9 @@ class GigaAMTranscriber:
         self._validate_input(input_path)
         logger.info("Начало транскрипции: %s", input_path)
 
-        if diarization != "none" and self.hf_token is None:
+        # «segments» (таймкоды фраз без спикеров) HF_TOKEN не нужен: веса VAD
+        # лежат в репозитории, эмбеддинги и кластеризация не запускаются.
+        if diarization in ("pyannote", "hybrid") and self.hf_token is None:
             warnings.warn(
                 "HF_TOKEN не установлен, диаризация будет пропущена. "
                 "Установите переменную окружения HF_TOKEN для диаризации."
@@ -517,7 +527,11 @@ class GigaAMTranscriber:
                     **diarization_kwargs,
                 )
 
-        if merge_same_speaker and result.segments:
+        # «segments»: границы фраз задаёт сегментатор (пауза ≥
+        # DIARIZATION_VAD_MIN_SILENCE_SECONDS, по умолчанию 0.5 с; запасной сплиттер
+        # тишины — фиксированные 500 мс). У всех сегментов speaker=None, т.е.
+        # «один спикер», и склейка соседних их стёрла бы.
+        if merge_same_speaker and diarization != "segments" and result.segments:
             merger = SegmentMerger(MergeConfig(max_gap=min_segment_gap))
             result.segments = merger.merge_same_speaker_segments(
                 result.segments,
@@ -556,61 +570,49 @@ class GigaAMTranscriber:
     ) -> TranscriptionResult:
         """Внутренний метод транскрипции аудио через ASR провайдер."""
         temp_audio: Optional[Path] = None
-        asr_kwargs: Dict[str, Any] = {
-            "language": language,
-            "diarization": diarization != "none",
-            "denoise": denoise not in ("none", "", None),
-        }
         try:
             working_audio, temp_audio = self._prepare_audio(audio_path, denoise=denoise)
             duration = self.audio_processor.get_duration(working_audio)
 
-            segments: List[TranscriptionSegment]
-            if diarization == "none":
-                if duration >= self.chunk_threshold:
-                    text = self._transcribe_chunked(
-                        working_audio, duration, session=session, **asr_kwargs,
-                    )
-                else:
-                    text = session.call(
-                        "transcribe", str(working_audio), **asr_kwargs,
-                    ).strip()
+            def whole_file_segments() -> List[TranscriptionSegment]:
+                """Сплошной текст одним сегментом на весь файл (режим «none»)."""
+                text = self._transcribe_whole_file(
+                    working_audio, duration, session=session,
+                    denoise=denoise, language=language,
+                )
                 if not text:
                     raise EmptyAudioError(str(audio_path))
-                segments = [
-                    TranscriptionSegment(
-                        text=text,
-                        start=0.0,
-                        end=duration,
-                    )
-                ]
+                return [TranscriptionSegment(text=text, start=0.0, end=duration)]
+
+            segments: List[TranscriptionSegment]
+            if diarization == "none":
+                segments = whole_file_segments()
             else:
                 speaker_segments = self._get_speaker_segments(
                     working_audio,
                     mode=diarization,
                     **diarization_kwargs,
                 )
-                merger = SegmentMerger(MergeConfig(min_presplit_duration=1.0))
-                speaker_segments = merger.merge_speaker_segments(speaker_segments)
-                speaker_segments = merger.merge_short_speaker_segments(speaker_segments)
-                segment_dicts = [
-                    {"start": seg.start, "end": seg.end, "speaker": seg.speaker}
-                    for seg in speaker_segments
-                ]
-                segment_dicts, group_sizes = self._split_oversized_segments(
-                    segment_dicts, self.chunk_duration,
-                )
-                api_segments = session.call(
-                    "transcribe_segments", str(working_audio), segment_dicts,
+                segments = self._transcribe_segments(
+                    working_audio,
+                    session=session,
+                    speaker_segments=speaker_segments,
+                    keep_boundaries=diarization == "segments",
                     language=language,
                 )
-                segments = [
-                    seg
-                    for seg in self._recombine_subsegments(api_segments, speaker_segments, group_sizes)
-                    if seg.text and seg.text.strip()
-                ]
                 if not segments:
-                    raise EmptyAudioError(str(audio_path))
+                    if diarization != "segments":
+                        raise EmptyAudioError(str(audio_path))
+                    # Сегментатор не нашёл речи (тихая запись) либо ASR не распознал
+                    # ни одной вырезанной фразы: файл уходит в сплошную транскрипцию,
+                    # а не в пустой результат. Текст будет, таймкодов фраз не будет.
+                    logger.warning(
+                        "Режим «segments»: %s в %s — файл транскрибируется целиком, без таймкодов фраз",
+                        "сегментатор не нашёл речи" if not speaker_segments
+                        else "ASR вернул пустой текст для всех фраз",
+                        working_audio.name,
+                    )
+                    segments = whole_file_segments()
 
             full_text = " ".join(seg.text for seg in segments)
             return TranscriptionResult(
@@ -628,6 +630,69 @@ class GigaAMTranscriber:
                     temp_audio.unlink()
                 except Exception:
                     pass
+
+    def _transcribe_whole_file(
+        self,
+        working_audio: Path,
+        duration: float,
+        *,
+        session: _ProviderSession,
+        denoise: str,
+        language: str,
+    ) -> str:
+        """Сплошной текст без меток времени: один запрос либо куски для длинного файла."""
+        asr_kwargs: Dict[str, Any] = {
+            "language": language,
+            "diarization": False,
+            "denoise": denoise not in ("none", "", None),
+        }
+        if duration >= self.chunk_threshold:
+            return self._transcribe_chunked(
+                working_audio, duration, session=session, **asr_kwargs,
+            )
+        return session.call(
+            "transcribe", str(working_audio), **asr_kwargs,
+        ).strip()
+
+    def _transcribe_segments(
+        self,
+        working_audio: Path,
+        *,
+        session: _ProviderSession,
+        speaker_segments: List[SpeakerSegment],
+        keep_boundaries: bool,
+        language: str,
+    ) -> List[TranscriptionSegment]:
+        """По одному запросу к ASR на каждый речевой сегмент; сегменты без текста отбрасываются.
+
+        ``keep_boundaries=False`` (диаризация): соседние сегменты одного спикера
+        склеиваются в реплики. ``keep_boundaries=True`` (режим «segments»):
+        границы сегментатора сохраняются — они и есть таймкоды фраз; короткие
+        (< 1 с) куски всё равно уходят соседям, чтобы ASR не галлюцинировал.
+        """
+        if not speaker_segments:
+            # Пустой список не уходит провайдеру: ASR нечего распознавать.
+            return []
+        merger = SegmentMerger(MergeConfig(min_presplit_duration=1.0))
+        if not keep_boundaries:
+            speaker_segments = merger.merge_speaker_segments(speaker_segments)
+        speaker_segments = merger.merge_short_speaker_segments(speaker_segments)
+        segment_dicts = [
+            {"start": seg.start, "end": seg.end, "speaker": seg.speaker}
+            for seg in speaker_segments
+        ]
+        segment_dicts, group_sizes = self._split_oversized_segments(
+            segment_dicts, self.chunk_duration,
+        )
+        api_segments = session.call(
+            "transcribe_segments", str(working_audio), segment_dicts,
+            language=language,
+        )
+        return [
+            seg
+            for seg in self._recombine_subsegments(api_segments, speaker_segments, group_sizes)
+            if seg.text and seg.text.strip()
+        ]
 
     @staticmethod
     def _split_oversized_segments(

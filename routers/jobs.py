@@ -45,7 +45,7 @@ router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 # и нормализуем к DiarizationMode через _map_diarization (как /api/transcribe
 # и autoflow). Раньше «advanced» проходил валидацию, но без маппинга уезжал
 # в transcribe(), где неизвестный режим молча давал [] → EmptyAudioError.
-_ALLOWED_DIARIZATION = {"none", "simple", "advanced", "pyannote", "hybrid"}
+_ALLOWED_DIARIZATION = {"none", "simple", "advanced", "pyannote", "hybrid", "segments"}
 _ALLOWED_DENOISE = {"none", "light", "medium"}
 _MAX_LANG_LEN = 8
 

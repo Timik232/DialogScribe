@@ -9,7 +9,7 @@ import json
 
 
 OutputFormat = Literal["txt", "json", "srt", "vtt", "docx", "pdf"]
-DiarizationMode = Literal["none", "pyannote", "hybrid"]
+DiarizationMode = Literal["none", "pyannote", "hybrid", "segments"]
 
 
 @dataclass
@@ -88,10 +88,15 @@ class TranscriptionSegment:
 
 @dataclass 
 class SpeakerSegment:
-    """Сегмент диаризации - информация о спикере."""
+    """Сегмент диаризации - информация о спикере.
+
+    ``speaker=None`` — сегмент без спикера (режим ``segments``: только
+    границы фраз по VAD/паузам, говорящие не определяются).
+    """
+
     start: float
     end: float
-    speaker: str
+    speaker: Optional[str]
     
     @property
     def duration(self) -> float:
