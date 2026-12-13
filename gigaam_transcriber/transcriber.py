@@ -528,8 +528,9 @@ class GigaAMTranscriber:
                 )
 
         # «segments»: границы фраз задаёт сегментатор (пауза ≥
-        # DIARIZATION_VAD_MIN_SILENCE_SECONDS, по умолчанию 0.5 с). У всех сегментов
-        # speaker=None, т.е. «один спикер», и склейка соседних их стёрла бы.
+        # DIARIZATION_VAD_MIN_SILENCE_SECONDS, по умолчанию 0.5 с; запасной сплиттер
+        # тишины — фиксированные 500 мс). У всех сегментов speaker=None, т.е.
+        # «один спикер», и склейка соседних их стёрла бы.
         if merge_same_speaker and diarization != "segments" and result.segments:
             merger = SegmentMerger(MergeConfig(max_gap=min_segment_gap))
             result.segments = merger.merge_same_speaker_segments(

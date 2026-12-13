@@ -65,10 +65,11 @@ class TestTranscribeCommand:
         assert "HF_TOKEN" not in result.output
         assert "Первая" in result.output
 
+    @pytest.mark.parametrize("mode", ["pyannote", "hybrid"])
     def test_speaker_modes_still_warn_without_hf_token(
-        self, no_hf_token, audio_file, fake_transcriber
+        self, mode, no_hf_token, audio_file, fake_transcriber
     ):
-        result = CliRunner().invoke(main, [str(audio_file), "--diarize", "pyannote", "--quiet"])
+        result = CliRunner().invoke(main, [str(audio_file), "--diarize", mode, "--quiet"])
 
         assert result.exit_code == 0, result.output
         assert "HF_TOKEN" in result.output
