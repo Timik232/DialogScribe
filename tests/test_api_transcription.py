@@ -98,6 +98,23 @@ class TestTranscribe:
         assert call_args.kwargs["diarization"] == "hybrid"
         assert call_args.kwargs["language"] == "en"
 
+    def test_segments_mode_reaches_the_transcriber_unchanged(self, client):
+        """Таймкоды фраз без спикеров: HTTP-значение и внутренний режим совпадают."""
+        c, mock_t = client
+        mock_t.transcribe.return_value = _mock_result(
+            segments=[_mock_segment("Hello", 0.0, 1.0), _mock_segment("World", 1.2, 2.0)],
+            duration=2.0,
+            text="Hello World",
+        )
+
+        resp = c.post("/api/transcribe", files=[_audio_file()], data={"diarization_mode": "segments"})
+
+        assert resp.status_code == 200
+        assert mock_t.transcribe.call_args.kwargs["diarization"] == "segments"
+        # Сегмент без спикера сериализуется без ключа speaker (exclude_none)
+        assert [s.get("speaker") for s in resp.json()["segments"]] == [None, None]
+        assert all("speaker" not in s for s in resp.json()["segments"])
+
     def test_invalid_file_format(self, client):
         c, _ = client
 

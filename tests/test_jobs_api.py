@@ -189,7 +189,12 @@ class TestJobsApi:
         """
         c, mock_t, _ = client
 
-        cases = [("simple", "hybrid"), ("advanced", "pyannote"), ("pyannote", "pyannote")]
+        cases = [
+            ("simple", "hybrid"),
+            ("advanced", "pyannote"),
+            ("pyannote", "pyannote"),
+            ("segments", "segments"),
+        ]
         modes = []
         for frontend_mode, expected in cases:
             resp = c.post(

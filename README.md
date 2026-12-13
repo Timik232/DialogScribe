@@ -183,7 +183,7 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `LIVE_ASR_MIN_SEGMENT_MS` | Только `pauses`: минимальная длина куска для коммита по паузе (500–5000) | `2000` |
 | `LIVE_ASR_MAX_SEGMENT_MS` | Только `pauses`: потолок буфера, кусок фиксируется и без паузы (3000–15000) | `8000` |
 | `LIVE_ASR_MIN_RANGE_DB` | Только `pauses`: минимальный разброс громкого и тихого для адаптивного порога (6–60) | `20` |
-| `DIARIZATION_HYBRID_SEGMENTER` | Чем гибридная диаризация (`hybrid`) режет звук на фразы: `gigaam_vad` — нейросетевой VAD GigaAM v4 (веса внутри образа, ничего не скачивает), `silence` — прежний порог тишины pydub | `gigaam_vad` |
+| `DIARIZATION_HYBRID_SEGMENTER` | Чем гибридная диаризация (`hybrid`) и режим `segments` (таймкоды фраз без спикеров) режут звук на фразы: `gigaam_vad` — нейросетевой VAD GigaAM v4 (веса внутри образа, ничего не скачивает), `silence` — прежний порог тишины pydub | `gigaam_vad` |
 | `DIARIZATION_VAD_MIN_SPEECH_SECONDS` | `gigaam_vad`: минимальная длина фразы, более короткие отбрасываются (0.05–2) | `0.25` |
 | `DIARIZATION_VAD_MIN_SILENCE_SECONDS` | `gigaam_vad`: пауза, которая делит звук на фразы (0.1–3) | `0.5` |
 | `DIARIZATION_VAD_PAD_SECONDS` | `gigaam_vad`: насколько каждая фраза расширяется в обе стороны (0–1) | `0.3` |
@@ -193,6 +193,8 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `DIARIZATION_MAX_SPEAKERS` | Потолок числа спикеров при автоматической оценке (2–16) | `8` |
 | `DIARIZATION_MIN_CLUSTER_SECONDS` | Минимальная суммарная речь кластера, чтобы он считался отдельным спикером; короткие кластеры уходят ближайшему (0–30) | `5.0` |
 | `DIARIZATION_RELIABLE_SEGMENT_SECONDS` | Фразы не короче этой кластеризуются; более короткие получают метку ближайшего центра кластера (0.5–5) | `2.0` |
+
+Режим разметки задаёт параметр `diarization_mode` запроса (`/api/transcribe`, `/api/jobs`, autoflow): `none` — сплошной текст одним сегментом; `segments` — обычная транскрибация по фразам с таймкодами, без определения говорящих (тот же сегментатор, что у `hybrid`, эмбеддинги и кластеризация не запускаются, `HF_TOKEN` не нужен); `simple` → `hybrid`; `advanced` → `pyannote`. Четыре параметра `DIARIZATION_VAD_*` действуют и на `segments`: пауза между фразами, их минимальная длина и расширение границ — те же, что у гибридной диаризации. Подробности и измерения: `docs/design/segments-mode.md`.
 
 Неверное значение любого из девяти параметров (четырёх `DIARIZATION_VAD_*` и пяти числа спикеров: не число или вне указанного диапазона) при старте логируется предупреждением и заменяется умолчанием — сервис не падает; пустое значение — как незаданное. Потолок `DIARIZATION_MAX_SPEAKERS` обязателен для обоих методов; если ни один кластер не набирает `DIARIZATION_MIN_CLUSTER_SECONDS`, разбиение сохраняется как есть.
 

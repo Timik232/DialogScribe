@@ -2,6 +2,7 @@
 	import AudioUploader from '$lib/components/AudioUploader.svelte';
 	import AsrProviderSelect from '$lib/components/AsrProviderSelect.svelte';
 	import { fetchApi, fetchApiBlob } from '$lib/services/api';
+	import { DIARIZATION_MODES, diarizationHint } from '$lib/services/diarizationModes';
 	import { JobPoller, stageLabel, type JobStatus } from '$lib/services/jobs';
 	import { ensureNotificationPermission, notifyJobFinished, resetJobNotification } from '$lib/services/notifications';
 	import {
@@ -371,10 +372,11 @@
 			<div class="field">
 				<label for="diarization">Диаризация</label>
 				<select id="diarization" class="input" bind:value={diarizationMode}>
-					<option value="none">Нет</option>
-					<option value="simple">Простая</option>
-					<option value="advanced">Расширенная</option>
+					{#each DIARIZATION_MODES as mode (mode.value)}
+						<option value={mode.value}>{mode.label}</option>
+					{/each}
 				</select>
+				<span class="field-hint">{diarizationHint(diarizationMode)}</span>
 			</div>
 			<div class="field">
 				<label for="denoise">Шумоподавление</label>
@@ -616,6 +618,12 @@
 	.field label {
 		font-size: 0.8125rem;
 		font-weight: 500;
+		color: var(--color-muted);
+	}
+
+	.field-hint {
+		font-size: 0.75rem;
+		line-height: 1.3;
 		color: var(--color-muted);
 	}
 

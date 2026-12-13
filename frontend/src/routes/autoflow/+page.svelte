@@ -3,6 +3,7 @@
 	import SafeMarkdown from '$lib/components/SafeMarkdown.svelte';
 	import MindmapViewer from '$lib/components/MindmapViewer.svelte';
 	import { fetchApi, fetchApiBlob } from '$lib/services/api';
+	import { DIARIZATION_MODES, diarizationHint } from '$lib/services/diarizationModes';
 	import { authStore } from '$lib/stores/auth';
 
 	interface Template {
@@ -420,10 +421,11 @@
 			<div class="field">
 				<label for="diarization">Диаризация</label>
 				<select id="diarization" class="input" bind:value={diarizationMode}>
-					<option value="none">Нет</option>
-					<option value="simple">Простая</option>
-					<option value="advanced">Расширенная</option>
+					{#each DIARIZATION_MODES as mode (mode.value)}
+						<option value={mode.value}>{mode.label}</option>
+					{/each}
 				</select>
+				<span class="field-hint">{diarizationHint(diarizationMode)}</span>
 			</div>
 		<div class="field">
 			<label for="denoise">Шумоподавление</label>
@@ -781,6 +783,12 @@
 	.field label {
 		font-size: 0.8125rem;
 		font-weight: 500;
+		color: var(--color-muted);
+	}
+
+	.field-hint {
+		font-size: 0.75rem;
+		line-height: 1.3;
 		color: var(--color-muted);
 	}
 

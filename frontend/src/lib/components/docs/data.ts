@@ -44,7 +44,7 @@ export const endpoints: ApiEndpoint[] = [
 		description: 'Транскрипция загруженного аудио/видео файла с опциональной диаризацией спикеров.',
 		parameters: [
 			{ name: 'file', type: 'UploadFile', required: true, description: 'Аудио/видео файл (wav, mp3, flac, ogg, mp4, mkv, avi, webm)' },
-			{ name: 'diarization_mode', type: 'string', required: false, default: 'none', description: 'Режим диаризации: none, pyannote, hybrid' },
+			{ name: 'diarization_mode', type: 'string', required: false, default: 'none', description: 'Режим разметки: none — сплошной текст; segments — транскрибация по фразам с таймкодами, без спикеров; hybrid (в UI «Простая») — быстрая диаризация; pyannote (в UI «Расширенная») — точная диаризация. Также принимаются simple → hybrid и advanced → pyannote' },
 			{ name: 'language', type: 'string', required: false, default: 'ru', description: 'Язык транскрипции (ru, en)' },
 			{ name: 'denoise', type: 'boolean', required: false, default: 'false', description: 'Включить шумоподавление' }
 		],
@@ -95,7 +95,7 @@ const data = await response.json();`,
 		description: 'Транскрипция аудио, записанного с микрофона.',
 		parameters: [
 			{ name: 'file', type: 'UploadFile', required: true, description: 'Аудио файл записи с микрофона' },
-			{ name: 'diarization_mode', type: 'string', required: false, default: 'none', description: 'Режим диаризации: none, pyannote, hybrid' },
+			{ name: 'diarization_mode', type: 'string', required: false, default: 'none', description: 'Режим разметки: none — сплошной текст; segments — транскрибация по фразам с таймкодами, без спикеров; hybrid (в UI «Простая») — быстрая диаризация; pyannote (в UI «Расширенная») — точная диаризация. Также принимаются simple → hybrid и advanced → pyannote' },
 			{ name: 'language', type: 'string', required: false, default: 'ru', description: 'Язык транскрипции' },
 			{ name: 'denoise', type: 'boolean', required: false, default: 'false', description: 'Включить шумоподавление' }
 		],
@@ -415,7 +415,7 @@ a.href = url; a.download = 'insights.txt'; a.click();`,
 			{ name: 'file_data', type: 'string', required: true, description: 'Файл в base64编码' },
 			{ name: 'filename', type: 'string', required: true, description: 'Имя файла' },
 			{ name: 'template_key', type: 'string', required: false, default: 'general', description: 'Ключ шаблона суммаризации' },
-			{ name: 'diarization_mode', type: 'string', required: false, default: 'none', description: 'Режим диаризации' },
+			{ name: 'diarization_mode', type: 'string', required: false, default: 'none', description: 'Режим разметки: none, segments (таймкоды фраз без спикеров), simple/advanced (диаризация)' },
 			{ name: 'include_summary', type: 'boolean', required: false, default: 'true', description: 'Включить суммаризацию' },
 			{ name: 'include_mindmap', type: 'boolean', required: false, default: 'true', description: 'Включить майндмап' },
 			{ name: 'include_insights', type: 'boolean', required: false, default: 'true', description: 'Включить инсайты' },
@@ -908,7 +908,7 @@ export const faqItems: FaqItem[] = [
 	},
 	{
 		question: 'Что такое диаризация и какие режимы доступны?',
-		answer: 'Диаризация — это определение говорящего в аудиозаписи. Доступны три режима: <strong>none</strong> — без диаризации (только текст), <strong>pyannote</strong> — точная диаризация через pyannote/speaker-diarization-3.1 (рекомендуется), <strong>hybrid</strong> — лёгкий режим на основе VAD и кластеризации (быстрее, но менее точно).'
+		answer: 'Диаризация — это определение говорящего в аудиозаписи. Доступны четыре режима: <strong>none</strong> — без диаризации (сплошной текст одним куском, без меток времени), <strong>segments</strong> — сегментация: обычная транскрибация, разбитая на фразы по паузам, у каждой фразы время начала и конца, говорящие не определяются (не требует HF_TOKEN), <strong>pyannote</strong> — точная диаризация через pyannote/speaker-diarization-3.1 (рекомендуется), <strong>hybrid</strong> — лёгкий режим на основе VAD и кластеризации (быстрее, но менее точно).',
 	},
 	{
 		question: 'Какие языки поддерживаются для транскрипции?',
