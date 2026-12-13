@@ -527,8 +527,9 @@ class GigaAMTranscriber:
                     **diarization_kwargs,
                 )
 
-        # «segments»: границы фраз задаёт сегментатор (паузы ≥ 0.6 с). У всех
-        # сегментов speaker=None, т.е. «один спикер», и склейка соседних их стёрла бы.
+        # «segments»: границы фраз задаёт сегментатор (пауза ≥
+        # DIARIZATION_VAD_MIN_SILENCE_SECONDS, по умолчанию 0.5 с). У всех сегментов
+        # speaker=None, т.е. «один спикер», и склейка соседних их стёрла бы.
         if merge_same_speaker and diarization != "segments" and result.segments:
             merger = SegmentMerger(MergeConfig(max_gap=min_segment_gap))
             result.segments = merger.merge_same_speaker_segments(
@@ -668,10 +669,10 @@ class GigaAMTranscriber:
         границы сегментатора сохраняются — они и есть таймкоды фраз; короткие
         (< 1 с) куски всё равно уходят соседям, чтобы ASR не галлюцинировал.
         """
-        merger = SegmentMerger(MergeConfig(min_presplit_duration=1.0))
         if not speaker_segments:
             # Пустой список не уходит провайдеру: ASR нечего распознавать.
             return []
+        merger = SegmentMerger(MergeConfig(min_presplit_duration=1.0))
         if not keep_boundaries:
             speaker_segments = merger.merge_speaker_segments(speaker_segments)
         speaker_segments = merger.merge_short_speaker_segments(speaker_segments)
