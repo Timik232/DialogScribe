@@ -469,7 +469,7 @@ class TestComputeProgressPlumbing:
 
         client = LLMClient(LLMClientConfig(api_key="k", base_url="http://test", model="m"))
         client.call = MagicMock(  # type: ignore[method-assign]
-            side_effect=lambda system_prompt, user_text, max_tokens=4096, model_override=None: "часть"
+            side_effect=lambda system_prompt, user_text, max_tokens=4096, model_override=None, require_complete=False: "часть"
         )
         return client
 

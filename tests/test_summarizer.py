@@ -307,7 +307,7 @@ class TestSummaryTemplates:
 
         assert await generate_summary(transcript, key, client) == "Пересказ приключения"
         client.call.assert_called_once_with(
-            SUMMARY_TEMPLATES[key]["system_prompt"], transcript, model_override=None
+            SUMMARY_TEMPLATES[key]["system_prompt"], transcript, model_override=None, require_complete=True
         )
 
     @pytest.mark.parametrize("key", ["dnd-detailed", "dnd-brief"])

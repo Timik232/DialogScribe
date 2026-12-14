@@ -50,6 +50,11 @@ services:
       - JWT_SECRET=${JWT_SECRET:-}
       - API_KEY=${API_KEY:-}
       - V1_API_ENABLED=${V1_API_ENABLED:-false}
+      # Summary model capabilities: use LiteLLM metadata with the app key,
+      # or explicitly set JSON limits per model alias (no secrets).
+      - SUMMARY_STRATEGY=${SUMMARY_STRATEGY:-auto}
+      - SUMMARY_MODEL_METADATA=${SUMMARY_MODEL_METADATA:-auto}
+      - SUMMARY_MODEL_LIMITS=${SUMMARY_MODEL_LIMITS:-}
       - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2048}
       # 600s keeps a single ASR request ≤19.2MB (16kHz-mono WAV); the ASR backend rejects files >25MiB
       - TRANSCRIPTION_CHUNK_THRESHOLD_SEC=${TRANSCRIPTION_CHUNK_THRESHOLD_SEC:-600}

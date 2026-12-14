@@ -1,0 +1,281 @@
+"""Regression tests for adaptive summary planning and complete LLM responses."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+
+from gigaam_transcriber.summarizer import (
+    SUMMARY_TEMPLATES,
+    LLMClient,
+    LLMClientConfig,
+    SummaryContextError,
+    SummaryIncompleteError,
+    _generate_summary_compute,
+    _hierarchical_reduce,
+)
+from gigaam_transcriber.summary_context import (
+    SummaryLimits,
+    resolve_limits,
+    split_bounded,
+    token_count,
+)
+
+
+@pytest.fixture(autouse=True)
+def configured_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use an explicitly configured local alias, with no network requests.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    monkeypatch.setenv(
+        "SUMMARY_MODEL_LIMITS",
+        json.dumps(
+            {
+                "timur_model": {
+                    "context_tokens": 393216,
+                    "input_tokens": 262144,
+                    "output_tokens": 131072,
+                }
+            }
+        ),
+    )
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "off")
+    monkeypatch.setenv("SUMMARY_STRATEGY", "auto")
+
+
+def make_client() -> LLMClient:
+    """Create an isolated mocked LLM client.
+
+    Returns:
+        Client with a mocked completion call.
+    """
+    client = LLMClient(LLMClientConfig(model="timur_model", base_url="http://test", api_key="test"))
+    client.call = MagicMock(return_value="Финальный пересказ")
+    return client
+
+
+@pytest.mark.parametrize("hours", [2, 3, 4, 6])
+@pytest.mark.parametrize("template", ["dnd-brief", "dnd-detailed"])
+def test_long_transcript_passed_intact(hours: int, template: str) -> None:
+    """Ensure long input is sent as one request, without content normalization.
+
+    Args:
+        hours: Simulated recording duration at approximately 577 chars/minute.
+        template: Summary template key.
+    """
+    client = make_client()
+    line = "[00:15:00] Игрок: Мы открыли дверь, нашли карту и вернулись в город.\n"
+    text = (line * (hours * 60 * 577 // len(line))) + "[04:00:00] Конец.\n"
+    result = _generate_summary_compute(text, SUMMARY_TEMPLATES[template]["system_prompt"], client)
+    assert result == "Финальный пересказ"
+    client.call.assert_called_once()
+    assert client.call.call_args.args[1] == text
+    assert client.call.call_args.kwargs["max_tokens"] == 8192
+    assert client.call.call_args.kwargs["require_complete"] is True
+
+
+def test_split_preserves_long_lines() -> None:
+    """Preserve every source character and strictly bound oversized lines."""
+    source = "Спикер 1: " + "слово " * 4000 + "\nСпикер 2: " + "я" * 10000
+    pieces = split_bounded(source, 512, "timur_model")
+    assert "".join(pieces) == source
+    assert len(pieces) > 2
+    assert all(token_count(piece, "timur_model") <= 512 for piece in pieces)
+
+
+def test_adaptive_map_reduce(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use larger, bounded evidence chunks and final template only at synthesis.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    monkeypatch.setenv(
+        "SUMMARY_MODEL_LIMITS",
+        json.dumps(
+            {"timur_model": {"context_tokens": 18000, "input_tokens": 16000, "output_tokens": 4000}}
+        ),
+    )
+    client = make_client()
+    text = "Герои нашли сокровище и спасли деревню.\n" * 2500
+    _generate_summary_compute(text, "Шаблон.", client)
+    calls = client.call.call_args_list
+    assert len(calls) > 2
+    assert "".join(call.args[1] for call in calls[:-1]) == text
+    assert all("перечень фактов" in call.args[0] for call in calls[:-1])
+    limits = SummaryLimits(18000, 16000, 4000)
+    for call in calls:
+        assert token_count(call.args[1], "timur_model") <= limits.text_budget(
+            call.args[0], "timur_model", call.kwargs["max_tokens"]
+        )
+
+
+def test_context_rejection_falls_back() -> None:
+    """Retry context rejection with smaller ordered chunks, not lost input."""
+    client = make_client()
+    client.call.side_effect = [
+        SummaryContextError("context"),
+        "факт 1",
+        "факт 2",
+        "факт 3",
+        "финал",
+    ]
+    text = "Событие произошло.\n" * 500
+    _generate_summary_compute(text, "Шаблон.", client)
+    calls = client.call.call_args_list
+    assert calls[0].args[1] == text
+    assert "".join(call.args[1] for call in calls[1:-1]) == text
+
+
+def test_truncation_retries_with_more_output() -> None:
+    """Do not publish a truncated direct response."""
+    client = make_client()
+    client.call.side_effect = [SummaryIncompleteError("length"), "Полный результат"]
+    assert _generate_summary_compute("Диалог.", "Шаблон.", client) == "Полный результат"
+    assert [c.kwargs["max_tokens"] for c in client.call.call_args_list] == [8192, 16384]
+
+
+def test_gateway_uses_minimum_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the minimum available capabilities across routing deployments.
+
+    Args:
+        monkeypatch: Mocking fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "on")
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
+    response = MagicMock()
+    response.json.return_value = {
+        "data": [
+            {
+                "model_name": "timur_model",
+                "model_info": {"max_input_tokens": 262144, "max_output_tokens": 131072},
+            },
+            {
+                "model_name": "timur_model",
+                "model_info": {"max_input_tokens": 64000, "max_output_tokens": 8000},
+            },
+            {"model_name": "other", "model_info": {}},
+        ]
+    }
+    get = MagicMock(return_value=response)
+    monkeypatch.setattr(httpx, "get", get)
+    assert resolve_limits("timur_model", "https://litellm.example/v1", "test") == SummaryLimits(
+        64000, 64000, 8000
+    )
+    assert get.call_args.args[0] == "https://litellm.example/model/info"
+    assert get.call_args.kwargs["follow_redirects"] is False
+
+
+def test_gateway_unavailable_retains_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not guess the context limit after an unavailable metadata endpoint.
+
+    Args:
+        monkeypatch: Mocking fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "on")
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
+    monkeypatch.setattr(httpx, "get", MagicMock(side_effect=httpx.ConnectError("unavailable")))
+    assert resolve_limits("timur_model", "http://test/v1", "test") is None
+
+
+def test_reduce_does_not_double_count_input() -> None:
+    """Use one reduction when evidence fits the actual remaining context."""
+    client = make_client()
+    summaries = ["Факт. " * 900, "Событие. " * 900]
+    limits = SummaryLimits(16000, 16000, 4096)
+    combined = "\n\n---\n\n".join(summaries)
+    budget = limits.text_budget("Шаблон.", "timur_model", 4096)
+    size = token_count(combined, "timur_model")
+    assert budget // 2 < size <= budget
+    _hierarchical_reduce(summaries, "Шаблон.", client, limits=limits)
+    client.call.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "reason,content", [("length", "обрезано"), ("stop", ""), ("content_filter", "часть")]
+)
+def test_llm_rejects_incomplete(reason: str, content: str) -> None:
+    """Reject invalid outputs in summary mode at the actual API boundary.
+
+    Args:
+        reason: Provider finish reason.
+        content: Returned assistant content.
+    """
+    client = LLMClient(LLMClientConfig(api_key="test"))
+    client._client = MagicMock()
+    response = client._client.chat.completions.create.return_value
+    response.choices = [MagicMock(finish_reason=reason)]
+    response.choices[0].message.content = content
+    with pytest.raises(SummaryIncompleteError):
+        client.call("prompt", "source", require_complete=True)
+
+
+def test_reduce_retry_respects_output_budget() -> None:
+    """Retry a truncated final synthesis with the larger allowed budget."""
+    client = make_client()
+    client.call.side_effect = [SummaryIncompleteError("length"), "Полный итог"]
+    result = _hierarchical_reduce(
+        ["Событие 1", "Событие 2"],
+        "Шаблон.",
+        client,
+        limits=SummaryLimits(65536, 65536, 16384),
+        output_tokens=8192,
+        retry_output_tokens=16384,
+    )
+    assert result == "Полный итог"
+    assert [c.kwargs["max_tokens"] for c in client.call.call_args_list] == [8192, 16384]
+
+
+def test_cancel_before_retry() -> None:
+    """Do not send another request after the progress hook cancels the job."""
+    client = make_client()
+    client.call.side_effect = [SummaryIncompleteError("length"), "Полный итог"]
+    progress = MagicMock(side_effect=[None, RuntimeError("cancelled")])
+    with pytest.raises(RuntimeError, match="cancelled"):
+        _generate_summary_compute("Диалог.", "Шаблон.", client, progress=progress)
+    client.call.assert_called_once()
+
+
+def test_content_filter_not_retried() -> None:
+    """Do not increase the output budget to retry a filtered response."""
+    client = make_client()
+    client.call.side_effect = SummaryIncompleteError("filtered", retryable=False)
+    with pytest.raises(SummaryIncompleteError):
+        _generate_summary_compute("Диалог.", "Шаблон.", client)
+    client.call.assert_called_once()
+
+
+def test_uneven_reduce_groups_fit() -> None:
+    """Pack every reduce group by its own size rather than the first group."""
+    client = make_client()
+    limits = SummaryLimits(12000, 12000, 4096)
+    summaries = ["начало. " * 100, "середина. " * 4500, "конец. " * 500]
+    _hierarchical_reduce(summaries, "Шаблон.", client, limits=limits)
+    assert client.call.call_count > 1
+    for call in client.call.call_args_list:
+        assert token_count(call.args[1], "timur_model") <= limits.text_budget(
+            call.args[0], "timur_model", 4096
+        )
+
+
+def test_legacy_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retain an explicit compatibility mode despite configured capabilities.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    monkeypatch.setenv("SUMMARY_STRATEGY", "legacy")
+    client = make_client()
+    _generate_summary_compute("Герои нашли карту. " * 1500, "Шаблон.", client)
+    assert client.call.call_count > 1
+
+
+def test_literal_special_tokens_are_counted() -> None:
+    """Treat text resembling tokenizer special tokens as ordinary transcript."""
+    text = "Реплика: <|endoftext|> <|fim_prefix|>"
+    assert token_count(text, "timur_model") > 0
+    assert "".join(split_bounded(text, 12, "timur_model")) == text
