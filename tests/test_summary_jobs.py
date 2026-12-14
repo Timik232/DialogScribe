@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from gigaam_transcriber.summarizer import SummaryContextError, SummaryIncompleteError
 from tests.conftest import make_mock_user
 
 TERMINAL = ("completed", "failed", "cancelled")
@@ -181,6 +182,13 @@ class TestSummaryJobsApi:
             (RuntimeError("boom"), "internal_error"),
             (ConnectionError("down"), "upstream_unavailable"),
             (ValueError("Текст слишком длинный"), "invalid_request"),
+            (
+                SummaryIncompleteError(
+                    "LLM returned an empty or incomplete summary (finish_reason=length, max_tokens=8192)"
+                ),
+                "upstream_incomplete",
+            ),
+            (SummaryContextError("Model context limit exceeded"), "upstream_context_exceeded"),
         ],
     )
     def test_compute_failure_is_reported_on_the_job(self, client, exc, code):
@@ -469,7 +477,7 @@ class TestComputeProgressPlumbing:
 
         client = LLMClient(LLMClientConfig(api_key="k", base_url="http://test", model="m"))
         client.call = MagicMock(  # type: ignore[method-assign]
-            side_effect=lambda system_prompt, user_text, max_tokens=4096, model_override=None: "часть"
+            side_effect=lambda system_prompt, user_text, max_tokens=4096, model_override=None, require_complete=False: "часть"
         )
         return client
 

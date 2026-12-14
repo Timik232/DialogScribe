@@ -42,6 +42,21 @@ BUILTIN_TEMPLATES = {
 
 
 class TestListTemplates:
+    def test_list_dnd_recap_templates(self, client: TestClient) -> None:
+        """Expose both recap variants as built-in templates in the real registry.
+
+        Args:
+            client: Authenticated API test client.
+        """
+        with patch("routers.templates.TemplateManager.list_templates", new_callable=AsyncMock, return_value=[]):
+            resp = client.get("/api/templates")
+        assert resp.status_code == 200
+        by_slug = {item["slug"]: item for item in resp.json()}
+        for slug in ("dnd-detailed", "dnd-brief"):
+            assert by_slug[slug]["is_custom"] is False
+            assert by_slug[slug]["name"] == SUMMARY_TEMPLATES[slug]["label"]
+            assert by_slug[slug]["system_prompt"] == SUMMARY_TEMPLATES[slug]["system_prompt"]
+
     def test_list_builtin_templates(self, client):
         with patch("routers.templates.SUMMARY_TEMPLATES", BUILTIN_TEMPLATES):
             with patch("routers.templates.TemplateManager.list_templates", new_callable=AsyncMock, return_value=[]):

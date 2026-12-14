@@ -141,7 +141,7 @@ const data = await response.json();`,
 		parameters: [
 			{ name: 'text', type: 'string', required: true, description: 'Текст транскрипции для суммаризации' },
 			{ name: 'model', type: 'string', required: false, description: 'Идентификатор LLM модели' },
-			{ name: 'template_key', type: 'string', required: false, default: 'general', description: 'Ключ шаблона (general, meeting, interview, lecture)' }
+			{ name: 'template_key', type: 'string', required: false, default: 'general', description: 'Ключ шаблона (general, meeting, interview, lecture, sales, dnd-detailed, dnd-brief); список — GET /api/templates' }
 		],
 		curlExample: `curl -X POST http://localhost:8000/api/summary \\
   -H "Authorization: Bearer YOUR_TOKEN" \\

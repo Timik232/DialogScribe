@@ -162,6 +162,9 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `LLM_MODELS` | Список доступных моделей (через запятую) | `gpt-4.1,gpt-4o-mini` |
 | `LOCAL_LLM_MODELS` | Модели на собственном инференсе — пометка «(локальная)» в списке моделей UI (через запятую). Дефолт — стабильный алиас `timur_model`, а не имя конкретного бэкенда | `timur_model` |
 | `LLM_API_KEY` | Ключ API для LLM | — |
+| `SUMMARY_STRATEGY` | `auto`: полный контекст при известных лимитах; `legacy`: чанки по 3000 | `auto` |
+| `SUMMARY_MODEL_METADATA` | `auto`: запрос /model/info для хостов litellm.*; `on`: для явно настроенного шлюза; `off`: без запроса метаданных | `auto` |
+| `SUMMARY_MODEL_LIMITS` | JSON лимитов по алиасам: context_tokens, input_tokens, output_tokens. Использовать только проверенные лимиты всех бэкендов алиаса. | — |
 | `MAX_CONCURRENT_SUMMARY_JOBS` | Сколько пересказов (фоновые задания `/api/summary/jobs`) считаются одновременно; остальные ждут в очереди | `2` |
 | `SUMMARY_JOB_TTL_S` | Сколько секунд завершённый пересказ доступен для опроса; хранится только в памяти процесса (в БД не пишется, при перезапуске пропадает) | `7200` |
 | `MAX_ACTIVE_SUMMARY_JOBS_PER_USER` | Сколько пересказов (в очереди + считающихся) один пользователь может держать одновременно; сверх — 429 | `2` |

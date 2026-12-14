@@ -291,3 +291,51 @@ class TestSummaryTemplates:
     def test_templates_contain_markdown_headers(self):
         for key, tpl in SUMMARY_TEMPLATES.items():
             assert "##" in tpl["system_prompt"], f"Template {key} should use Markdown headers"
+
+    @pytest.mark.parametrize("key", ["dnd-detailed", "dnd-brief"])
+    @pytest.mark.asyncio
+    async def test_dnd_recap_single_chunk(self, key: str) -> None:
+        """Pass the chosen D&D recap prompt to the model for a short transcript.
+
+        Args:
+            key: Built-in recap template slug.
+        """
+        client = MagicMock()
+        client.config.model = DEFAULT_MODEL
+        client.call.return_value = "Пересказ приключения"
+        transcript = "Герои открыли сундук и нашли карту."
+
+        assert await generate_summary(transcript, key, client) == "Пересказ приключения"
+        client.call.assert_called_once_with(
+            SUMMARY_TEMPLATES[key]["system_prompt"],
+            transcript,
+            max_tokens=4096,
+            model_override=None,
+            require_complete=True,
+        )
+
+    @pytest.mark.parametrize("key", ["dnd-detailed", "dnd-brief"])
+    @pytest.mark.asyncio
+    async def test_dnd_recap_map_reduce(self, key: str) -> None:
+        """Keep recap instructions at both stages of a multi-part transcript.
+
+        Args:
+            key: Built-in recap template slug.
+        """
+        client = MagicMock()
+        client.config.model = DEFAULT_MODEL
+        client.call.side_effect = ["Герои нашли карту.", "Герои ушли.", "Общий пересказ"]
+        chunks = ["Герои открыли сундук и нашли карту.", "Затем герои ушли."]
+
+        with patch("gigaam_transcriber.summarizer.split_into_chunks", return_value=chunks):
+            assert await generate_summary(" ".join(chunks), key, client) == "Общий пересказ"
+
+        calls = client.call.call_args_list
+        assert len(calls) == 3
+        prompt = SUMMARY_TEMPLATES[key]["system_prompt"]
+        for i, chunk in enumerate(chunks):
+            assert prompt in calls[i].args[0]
+            assert f"часть {i + 1} из 2" in calls[i].args[0]
+            assert calls[i].args[1] == chunk
+        assert prompt in calls[2].args[0]
+        assert calls[2].args[1] == "Герои нашли карту.\n\n---\n\nГерои ушли."

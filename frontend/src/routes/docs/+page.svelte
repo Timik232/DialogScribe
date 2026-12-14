@@ -147,7 +147,7 @@
 			<div class="analysis-features">
 				<div class="analysis-item">
 					<h4>📝 Суммаризация</h4>
-					<p>Генерация краткого содержания с использованием настраиваемых шаблонов (<code>template_key</code>: general, meeting, interview, lecture).</p>
+					<p>Генерация краткого содержания с использованием настраиваемых шаблонов (<code>template_key</code>: general, meeting, interview, lecture, sales). Для игровых сессий ДнД доступны подробный (<code>dnd-detailed</code>) и короткий (<code>dnd-brief</code>) пересказы. Полный список — <code>GET /api/templates</code>.</p>
 				</div>
 				<div class="analysis-item">
 					<h4>🗺️ Майндмап</h4>

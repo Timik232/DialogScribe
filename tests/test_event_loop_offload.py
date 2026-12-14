@@ -40,7 +40,14 @@ class RecordingSlowLLM:
         self.calls: list[dict] = []
         self.call_threads: list[threading.Thread] = []
 
-    def call(self, system_prompt, user_text, max_tokens=4096, model_override=None):
+    def call(
+        self,
+        system_prompt,
+        user_text,
+        max_tokens=4096,
+        model_override=None,
+        require_complete=False,
+    ):
         with self._lock:
             self.calls.append(
                 {"system": system_prompt, "user": user_text, "model": model_override}
