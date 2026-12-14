@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import MagicMock
 
 import httpx
@@ -485,3 +486,176 @@ def test_context_rejection_without_require_complete_keeps_generic_error() -> Non
     client = _client_rejecting_with(400, "This model's maximum context length is 262144 tokens")
     with pytest.raises(RuntimeError):
         client.call("Шаблон.", "текст")
+
+
+# ---------------------------------------------------------------------------
+# Discarded limits sources are logged, never silent (review finding F4, F8)
+# ---------------------------------------------------------------------------
+
+
+def _gateway_rows(rows: list) -> MagicMock:
+    """Build a mocked httpx.get response carrying LiteLLM model rows.
+
+    Args:
+        rows: Value of the ``data`` field.
+
+    Returns:
+        Response mock.
+    """
+    response = MagicMock()
+    response.json.return_value = {"data": rows}
+    return MagicMock(return_value=response)
+
+
+def _logged(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    """Return messages logged at the given level or above.
+
+    Args:
+        caplog: Log capture fixture.
+        level: Minimum logging level.
+
+    Returns:
+        Formatted messages.
+    """
+    return [r.getMessage() for r in caplog.records if r.levelno >= level]
+
+
+def test_invalid_configured_values_are_logged(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    """An entry with unusable numbers is reported instead of silently disabling adaptive.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    _legacy_env(monkeypatch)
+    monkeypatch.setenv(
+        "SUMMARY_MODEL_LIMITS",
+        json.dumps({"timur_model": {"context_tokens": 393216, "input_tokens": 262144, "output_tokens": 400000}}),
+    )
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "http://test", "test") is None
+    msgs = _logged(caplog, logging.WARNING)
+    assert len(msgs) == 1
+    assert "SUMMARY_MODEL_LIMITS" in msgs[0] and "timur_model" in msgs[0]
+
+
+def test_invalid_configured_json_logs_exactly_one_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Broken JSON keeps its single diagnostic.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "off")
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "not json")
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "http://test", "test") is None
+    msgs = _logged(caplog, logging.WARNING)
+    assert msgs == ["Invalid SUMMARY_MODEL_LIMITS configuration"]
+
+
+def test_configured_entry_for_another_model_is_silent(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Not configuring this model is a normal state, not a misconfiguration.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "off")
+    monkeypatch.setenv(
+        "SUMMARY_MODEL_LIMITS",
+        json.dumps({"gpt-4": {"context_tokens": 8000, "input_tokens": 8000, "output_tokens": 1000}}),
+    )
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "http://test", "test") is None
+    assert _logged(caplog, logging.WARNING) == []
+
+
+def test_deployment_without_output_limit_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """A matching deployment missing max_output_tokens is named before discovery is dropped.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "on")
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
+    rows = [
+        {
+            "model_name": "timur_model",
+            "model_info": {"max_input_tokens": 262144, "max_tokens": 393216},
+        }
+    ]
+    monkeypatch.setattr(httpx, "get", _gateway_rows(rows))
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "https://litellm.test/v1", "test") is None
+    msgs = _logged(caplog, logging.WARNING)
+    assert len(msgs) == 1
+    assert "timur_model" in msgs[0] and "max_output_tokens" in msgs[0]
+
+
+def test_unknown_strategy_and_metadata_mode_are_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Typos in the two switches are reported instead of quietly meaning auto/off.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    monkeypatch.setenv("SUMMARY_STRATEGY", "legac")
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "aut")
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
+    get = _gateway_rows([])
+    monkeypatch.setattr(httpx, "get", get)
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "https://litellm.test/v1", "test") is None
+    msgs = _logged(caplog, logging.WARNING)
+    assert any("SUMMARY_STRATEGY" in m for m in msgs)
+    assert any("SUMMARY_MODEL_METADATA" in m for m in msgs)
+    get.assert_not_called()
+
+
+def test_blank_switches_mean_defaults_silently(
+    monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    """Blank values mean unset, as elsewhere in the app, without a warning.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    monkeypatch.setenv("SUMMARY_STRATEGY", "   ")
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "")
+    monkeypatch.setenv(
+        "SUMMARY_MODEL_LIMITS",
+        json.dumps({"timur_model": {"context_tokens": 393216, "input_tokens": 262144, "output_tokens": 131072}}),
+    )
+    with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "http://test", "test") == SummaryLimits(
+            393216, 262144, 131072
+        )
+    assert _logged(caplog, logging.WARNING) == []
+
+
+def test_non_root_base_url_path_is_logged(monkeypatch: pytest.MonkeyPatch, caplog) -> None:
+    """A prefixed base_url says where the metadata probe goes (review finding F8).
+
+    Args:
+        monkeypatch: Environment patch fixture.
+        caplog: Log capture fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "on")
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
+    get = _gateway_rows([])
+    monkeypatch.setattr(httpx, "get", get)
+    with caplog.at_level(logging.INFO, logger="gigaam_transcriber.llm"):
+        assert resolve_limits("timur_model", "https://litellm.example/api/v1", "test") is None
+    assert get.call_args.args[0] == "https://litellm.example/api/model/info"
+    assert any("model/info" in r.getMessage() for r in caplog.records)

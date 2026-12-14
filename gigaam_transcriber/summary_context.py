@@ -90,12 +90,25 @@ def _configured_limits(model: str) -> SummaryLimits | None:
         Valid configured limits or None.
     """
     try:
-        item = json.loads(os.getenv("SUMMARY_MODEL_LIMITS") or "{}").get(model, {})
-        total = _positive(item.get("context_tokens"))
-        inp = _positive(item.get("input_tokens"))
-        out = _positive(item.get("output_tokens"))
+        configured = json.loads(os.getenv("SUMMARY_MODEL_LIMITS") or "{}")
+        if not isinstance(configured, dict):
+            raise TypeError("SUMMARY_MODEL_LIMITS must be a JSON object")
+        entry = configured.get(model)
+        if entry is None:
+            return None
+        if not isinstance(entry, dict):
+            logger.warning("SUMMARY_MODEL_LIMITS entry for %s ignored: expected an object", model)
+            return None
+        total = _positive(entry.get("context_tokens"))
+        inp = _positive(entry.get("input_tokens"))
+        out = _positive(entry.get("output_tokens"))
         if total and inp and out and out < total:
             return SummaryLimits(total, min(inp, total), out)
+        logger.warning(
+            "SUMMARY_MODEL_LIMITS entry for %s ignored: context_tokens, input_tokens and "
+            "output_tokens must be positive integers and output_tokens below context_tokens",
+            model,
+        )
     except (ValueError, AttributeError, TypeError):
         logger.warning("Invalid SUMMARY_MODEL_LIMITS configuration")
     return None
@@ -115,8 +128,11 @@ def _gateway_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | 
     if not isinstance(base_url, str) or not isinstance(api_key, str):
         return None
     url = urlsplit(base_url)
-    mode = os.getenv("SUMMARY_MODEL_METADATA", "auto").lower()
-    if mode not in ("auto", "on") or not api_key:
+    mode = (os.getenv("SUMMARY_MODEL_METADATA") or "").strip().lower() or "auto"
+    if mode not in ("auto", "on", "off"):
+        logger.warning("Unknown SUMMARY_MODEL_METADATA=%r; metadata lookup disabled", mode)
+        return None
+    if mode == "off" or not api_key:
         return None
     if mode == "auto" and not (url.hostname or "").startswith("litellm."):
         return None
@@ -127,6 +143,10 @@ def _gateway_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | 
     path = url.path.rstrip("/")
     if path.endswith("/v1"):
         path = path[:-3]
+    if path:
+        # LiteLLM serves /model/info at its root; under a path prefix the derived
+        # endpoint is a guess, so say where the probe goes.
+        logger.info("Summary model metadata: base_url path %r; probing %s/model/info", url.path, path)
     endpoint = urlunsplit((url.scheme, url.netloc, path + "/model/info", "", ""))
     try:
         response = httpx.get(
@@ -151,6 +171,11 @@ def _gateway_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | 
                 or inp
             )
             if not inp or not out or total <= 1:
+                logger.warning(
+                    "Summary model metadata for %s ignored: a deployment lacks "
+                    "max_input_tokens/max_output_tokens",
+                    model,
+                )
                 return None
             limits.append(SummaryLimits(total, min(inp, total), out))
         if limits:
@@ -175,7 +200,10 @@ def resolve_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | N
     Returns:
         Configured/discovered limits or None to retain legacy behavior.
     """
-    if os.getenv("SUMMARY_STRATEGY", "auto").lower() == "legacy":
+    strategy = (os.getenv("SUMMARY_STRATEGY") or "").strip().lower() or "auto"
+    if strategy not in ("auto", "legacy"):
+        logger.warning("Unknown SUMMARY_STRATEGY=%r; using auto", strategy)
+    if strategy == "legacy":
         return None
     configured = _configured_limits(model)
     discovered = _gateway_limits(model, base_url, api_key)
