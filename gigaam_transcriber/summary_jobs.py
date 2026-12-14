@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from gigaam_transcriber.summarizer import SummaryContextError, SummaryIncompleteError
+
 logger = logging.getLogger("dialogscribe-summary-jobs")
 
 QUEUED = "queued"
@@ -269,6 +271,14 @@ async def _run(
                 )
             except SummaryJobCancelledError:
                 job.status, job.stage = CANCELLED, CANCELLED
+            except SummaryIncompleteError as exc:
+                logger.warning("Summary job %s: incomplete model output: %s", job.id, exc)
+                job.status, job.stage = FAILED, "error"
+                job.error = {"code": "upstream_incomplete", "message": str(exc)}
+            except SummaryContextError as exc:
+                logger.warning("Summary job %s: model context limit exceeded", job.id)
+                job.status, job.stage = FAILED, "error"
+                job.error = {"code": "upstream_context_exceeded", "message": str(exc)}
             except ValueError as exc:
                 logger.warning("Summary job %s rejected: %s", job.id, exc)
                 job.status, job.stage = FAILED, "error"

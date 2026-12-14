@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from gigaam_transcriber.summarizer import SummaryContextError, SummaryIncompleteError
 from tests.conftest import make_mock_user, setup_auth_override, clear_auth_override
 
 
@@ -119,6 +120,43 @@ class TestSummary:
             )
 
         assert resp.status_code == 502
+
+    def test_summary_incomplete_output_is_an_upstream_error(self, client):
+        mock_llm = _mock_llm()
+        exc = SummaryIncompleteError(
+            "LLM returned an empty or incomplete summary (finish_reason=length, max_tokens=8192)"
+        )
+
+        with (
+            patch("routers.analysis.llm_client", mock_llm),
+            patch("routers.analysis.generate_summary", new=AsyncMock(side_effect=exc)),
+        ):
+            resp = client.post(
+                "/api/summary",
+                json={"text": "Text"},
+            )
+
+        assert resp.status_code == 502
+        assert resp.json()["detail"]["error"]["code"] == "upstream_incomplete"
+        assert "finish_reason=length" in resp.json()["detail"]["error"]["message"]
+
+    def test_summary_context_exceeded_is_not_a_client_error(self, client):
+        mock_llm = _mock_llm()
+
+        with (
+            patch("routers.analysis.llm_client", mock_llm),
+            patch(
+                "routers.analysis.generate_summary",
+                new=AsyncMock(side_effect=SummaryContextError("Model context limit exceeded")),
+            ),
+        ):
+            resp = client.post(
+                "/api/summary",
+                json={"text": "Text"},
+            )
+
+        assert resp.status_code == 413
+        assert resp.json()["detail"]["error"]["code"] == "upstream_context_exceeded"
 
 
 class TestMindmap:

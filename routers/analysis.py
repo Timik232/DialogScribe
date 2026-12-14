@@ -19,6 +19,8 @@ from gigaam_transcriber.models import User
 from gigaam_transcriber.rate_limit import user_rate_limit
 from gigaam_transcriber.summarizer import (
     LLMClient,
+    SummaryContextError,
+    SummaryIncompleteError,
     generate_summary,
     get_available_models,
     resolve_summary_prompt,
@@ -116,6 +118,11 @@ async def post_summary(
         md_result = await generate_summary(body.text, body.template_key, llm_client, model=body.model)
         await track_usage(db, user.id, "llm_call", 1.0)
         return {"summary_markdown": md_result}
+    except SummaryIncompleteError as exc:
+        logger.warning("Summary generation incomplete (correlation_id=%s): %s", get_correlation_id(), exc)
+        raise api_error(502, "upstream_incomplete", str(exc)) from exc
+    except SummaryContextError as exc:
+        raise api_error(413, "upstream_context_exceeded", str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ConnectionError as exc:
