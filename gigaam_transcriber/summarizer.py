@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Optional
 
 from openai import OpenAI, APIError, APIConnectionError, RateLimitError, AuthenticationError
@@ -45,6 +46,8 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "glm-5-turbo"
 MAX_CHUNK_TOKENS = 3000
 CHUNK_OVERLAP_SENTENCES = 2
+LEGACY_OUTPUT_TOKENS = 4096
+LEGACY_RETRY_OUTPUT_TOKENS = 8192
 
 
 def _default_base_url() -> str:
@@ -554,6 +557,55 @@ def split_text(
 # ---------------------------------------------------------------------------
 
 
+def _call_with_budget_retry(
+    llm_client: LLMClient,
+    prompt: str,
+    source: str,
+    *,
+    model: str | None,
+    output_tokens: int,
+    retry_output_tokens: int | None,
+    limits: SummaryLimits,
+    on_retry: Callable[[], None] | None = None,
+) -> str:
+    """One complete-output call, retried once with a larger completion budget.
+
+    Args:
+        llm_client: Configured client.
+        prompt: System instructions.
+        source: Source text or evidence.
+        model: Optional routing override.
+        output_tokens: First completion budget, including reasoning.
+        retry_output_tokens: Larger budget for the single retry, or None to fail fast.
+        limits: Capability envelope that must still fit the retried request.
+        on_retry: Progress/cancellation hook executed before the retried call.
+
+    Returns:
+        Complete model output.
+
+    Raises:
+        SummaryIncompleteError: The response is still incomplete after the retry,
+            the cause is not retryable, or no larger budget fits the context.
+    """
+    effective_model = model or llm_client.config.model
+    try:
+        return llm_client.call(
+            prompt, source, max_tokens=output_tokens, model_override=model, require_complete=True,
+        )
+    except SummaryIncompleteError as exc:
+        if not exc.retryable or not retry_output_tokens or retry_output_tokens <= output_tokens:
+            raise
+        if token_count(source, effective_model) > limits.text_budget(
+            prompt, effective_model, retry_output_tokens
+        ):
+            raise
+        if on_retry:
+            on_retry()
+        return llm_client.call(
+            prompt, source, max_tokens=retry_output_tokens, model_override=model, require_complete=True,
+        )
+
+
 def _hierarchical_reduce(
     chunk_summaries: list[str],
     reduce_prompt: str,
@@ -599,24 +651,16 @@ def _hierarchical_reduce(
         """
         if on_call:
             on_call()
-        try:
-            return llm_client.call(
-                prompt, source, max_tokens=output_tokens,
-                model_override=model, require_complete=True,
-            )
-        except SummaryIncompleteError as exc:
-            if not exc.retryable or not retry_output_tokens or retry_output_tokens <= output_tokens:
-                raise
-            if token_count(source, effective_model) > limits.text_budget(
-                prompt, effective_model, retry_output_tokens
-            ):
-                raise
-            if on_call:
-                on_call()
-            return llm_client.call(
-                prompt, source, max_tokens=retry_output_tokens,
-                model_override=model, require_complete=True,
-            )
+        return _call_with_budget_retry(
+            llm_client,
+            prompt,
+            source,
+            model=model,
+            output_tokens=output_tokens,
+            retry_output_tokens=retry_output_tokens,
+            limits=limits,
+            on_retry=on_call,
+        )
 
     separator = "\n\n---\n\n"
     combined = separator.join(chunk_summaries)
@@ -713,22 +757,18 @@ def _adaptive_summary(
         Returns:
             Complete model output.
         """
-        if progress:
-            progress(stage, done, total)
-        try:
-            return llm_client.call(
-                prompt, source, max_tokens=output, model_override=model, require_complete=True,
-            )
-        except SummaryIncompleteError as exc:
-            if not exc.retryable or retry_output <= output or token_count(source, effective_model) > limits.text_budget(
-                prompt, effective_model, retry_output
-            ):
-                raise
-            if progress:
-                progress(stage, done, total)
-            return llm_client.call(
-                prompt, source, max_tokens=retry_output, model_override=model, require_complete=True,
-            )
+        report: Callable[[str, int, int], None] = progress or (lambda *_args: None)
+        report(stage, done, total)
+        return _call_with_budget_retry(
+            llm_client,
+            prompt,
+            source,
+            model=model,
+            output_tokens=output,
+            retry_output_tokens=retry_output,
+            limits=limits,
+            on_retry=partial(report, stage, done, total),
+        )
 
     chunk_cap = MAP_CHUNK_TOKENS
     if source_tokens <= direct_budget:
@@ -820,8 +860,12 @@ def _generate_summary_compute(
         return _adaptive_summary(transcription_text, system_prompt, llm_client, model, progress, limits)
 
     total = get_model_context_limit(effective_model)
-    legacy_limits = SummaryLimits(total, total, 4096)
-    chunk_budget = min(MAX_CHUNK_TOKENS, legacy_limits.text_budget(system_prompt, effective_model, 4096) - 128)
+    legacy_limits = SummaryLimits(total, total, LEGACY_OUTPUT_TOKENS)
+    legacy_retry = LEGACY_RETRY_OUTPUT_TOKENS if total > LEGACY_RETRY_OUTPUT_TOKENS else None
+    chunk_budget = min(
+        MAX_CHUNK_TOKENS,
+        legacy_limits.text_budget(system_prompt, effective_model, LEGACY_OUTPUT_TOKENS) - 128,
+    )
     if chunk_budget <= 0:
         raise ValueError("No context budget for summary input")
     chunks = split_into_chunks(
@@ -829,23 +873,38 @@ def _generate_summary_compute(
     )
     # Preserve the legacy overlap when safe, but enforce its actual token cap.
     chunks = [piece for chunk in chunks for piece in split_bounded(chunk, chunk_budget, effective_model)]
+    report: Callable[[str, int, int], None] = progress or (lambda *_args: None)
     if len(chunks) == 1:
-        if progress:
-            progress("map", 0, 1)
-        return llm_client.call(system_prompt, chunks[0], model_override=model, require_complete=True)
+        report("map", 0, 1)
+        return _call_with_budget_retry(
+            llm_client,
+            system_prompt,
+            chunks[0],
+            model=model,
+            output_tokens=LEGACY_OUTPUT_TOKENS,
+            retry_output_tokens=legacy_retry,
+            limits=legacy_limits,
+            on_retry=partial(report, "map", 0, 1),
+        )
 
     logger.info("Summary strategy=legacy | chunks=%d", len(chunks))
     chunk_summaries: list[str] = []
     for i, chunk in enumerate(chunks):
-        if progress:
-            progress("map", i, len(chunks))
+        report("map", i, len(chunks))
         chunk_prompt = (
             f"{system_prompt}\n\n"
             f"⚠️ Это часть {i + 1} из {len(chunks)} полной транскрипции. "
             "Суммаризируй эту часть, сохранив все ключевые факты."
         )
-        chunk_summaries.append(llm_client.call(
-            chunk_prompt, chunk, model_override=model, require_complete=True,
+        chunk_summaries.append(_call_with_budget_retry(
+            llm_client,
+            chunk_prompt,
+            chunk,
+            model=model,
+            output_tokens=LEGACY_OUTPUT_TOKENS,
+            retry_output_tokens=legacy_retry,
+            limits=legacy_limits,
+            on_retry=partial(report, "map", i, len(chunks)),
         ))
 
     reduce_prompt = (
@@ -867,7 +926,7 @@ def _generate_summary_compute(
 
     return _hierarchical_reduce(
         chunk_summaries, reduce_prompt, llm_client, model=model, on_call=on_reduce_call,
-        limits=legacy_limits,
+        limits=legacy_limits, retry_output_tokens=legacy_retry,
     )
 
 

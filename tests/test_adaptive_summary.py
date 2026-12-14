@@ -279,3 +279,145 @@ def test_literal_special_tokens_are_counted() -> None:
     text = "Реплика: <|endoftext|> <|fim_prefix|>"
     assert token_count(text, "timur_model") > 0
     assert "".join(split_bounded(text, 12, "timur_model")) == text
+
+
+# ---------------------------------------------------------------------------
+# Legacy path: truncated output gets the same single budget retry as adaptive
+# ---------------------------------------------------------------------------
+
+LEGACY_TEXT = "Герои нашли карту. " * 1500  # several 3000-token legacy chunks
+LEGACY_OUTPUT = 4096
+LEGACY_RETRY_OUTPUT = 8192
+
+
+def _legacy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force the legacy path: no configured limits, no metadata lookups.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
+    monkeypatch.setenv("SUMMARY_MODEL_METADATA", "off")
+    monkeypatch.setenv("SUMMARY_STRATEGY", "auto")
+
+
+def _budgets(client: LLMClient) -> list:
+    """Return the max_tokens of every mocked call in order.
+
+    Args:
+        client: Mocked client.
+
+    Returns:
+        Requested completion budgets.
+    """
+    return [c.kwargs.get("max_tokens") for c in client.call.call_args_list]
+
+
+def test_legacy_map_retries_truncated_call_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A truncated legacy chunk summary is retried once with a larger budget.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    _legacy_env(monkeypatch)
+    client = make_client()
+    calls = 0
+
+    def call(prompt: str, source: str, **kwargs) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise SummaryIncompleteError(
+                "LLM returned an empty or incomplete summary (finish_reason=length, max_tokens=4096)"
+            )
+        return "Часть саммари."
+
+    client.call.side_effect = call
+    assert _generate_summary_compute(LEGACY_TEXT, "Шаблон.", client) == "Часть саммари."
+    budgets = _budgets(client)
+    assert budgets[:2] == [LEGACY_OUTPUT, LEGACY_RETRY_OUTPUT]
+    assert LEGACY_RETRY_OUTPUT not in budgets[2:]
+    assert calls > 2  # several map calls plus the reduce
+    assert all(c.kwargs["require_complete"] is True for c in client.call.call_args_list)
+
+
+def test_legacy_single_chunk_retries_with_larger_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The one-chunk legacy request also retries once instead of failing.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    _legacy_env(monkeypatch)
+    client = make_client()
+    client.call.side_effect = [SummaryIncompleteError("length"), "Пересказ приключения"]
+    assert (
+        _generate_summary_compute("Герои открыли сундук и нашли карту.", "Шаблон.", client)
+        == "Пересказ приключения"
+    )
+    assert _budgets(client) == [LEGACY_OUTPUT, LEGACY_RETRY_OUTPUT]
+
+
+def test_legacy_reduce_retries_truncated_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A truncated final reduction is retried with the larger budget.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    _legacy_env(monkeypatch)
+    client = make_client()
+    truncated = False
+
+    def call(prompt: str, source: str, **kwargs) -> str:
+        nonlocal truncated
+        if "Это часть" in prompt:
+            return "Часть саммари."
+        if not truncated:
+            truncated = True
+            raise SummaryIncompleteError("length")
+        return "Итоговый пересказ."
+
+    client.call.side_effect = call
+    assert _generate_summary_compute(LEGACY_TEXT, "Шаблон.", client) == "Итоговый пересказ."
+    tail = client.call.call_args_list[-2:]
+    assert _budgets(client)[-2:] == [LEGACY_OUTPUT, LEGACY_RETRY_OUTPUT]
+    assert all("Это часть" not in c.args[0] for c in tail)
+
+
+def test_legacy_non_retryable_truncation_raises_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A content filter verdict is final: one call, then the explicit error.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    _legacy_env(monkeypatch)
+    client = make_client()
+    client.call.side_effect = SummaryIncompleteError("content_filter", retryable=False)
+    with pytest.raises(SummaryIncompleteError):
+        _generate_summary_compute(LEGACY_TEXT, "Шаблон.", client)
+    assert client.call.call_count == 1
+
+
+def test_legacy_retry_runs_progress_hook_before_second_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation is checked before the retried call, not after it.
+
+    Args:
+        monkeypatch: Environment patch fixture.
+    """
+    _legacy_env(monkeypatch)
+    client = make_client()
+    stages: list[tuple[str, int, int]] = []
+
+    def call(prompt: str, source: str, **kwargs) -> str:
+        if len(stages) == 1:
+            raise SummaryIncompleteError("length")
+        return "Часть саммари."
+
+    client.call.side_effect = call
+    _generate_summary_compute(LEGACY_TEXT, "Шаблон.", client, progress=lambda *s: stages.append(s))
+    assert stages[0][0] == "map" and stages[0][1] == 0  # hook before the first map call
+    assert stages[1] == stages[0]  # the same unit's hook runs again before the retried call
+    assert len([s for s in stages if s[0] == "map" and s[1] == 0]) == 2
