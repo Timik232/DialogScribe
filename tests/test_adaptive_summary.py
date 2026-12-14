@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from openai import APIStatusError
 
 from gigaam_transcriber.summarizer import (
     SUMMARY_TEMPLATES,
@@ -421,3 +422,66 @@ def test_legacy_retry_runs_progress_hook_before_second_call(
     assert stages[0][0] == "map" and stages[0][1] == 0  # hook before the first map call
     assert stages[1] == stages[0]  # the same unit's hook runs again before the retried call
     assert len([s for s in stages if s[0] == "map" and s[1] == 0]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Context-length rejections: 400, 413 and 422 from the gateway
+# ---------------------------------------------------------------------------
+
+
+def _client_rejecting_with(status: int, message: str) -> LLMClient:
+    """Build a real LLMClient whose transport raises the given API error.
+
+    Args:
+        status: HTTP status of the gateway rejection.
+        message: Error message body.
+
+    Returns:
+        Client with a mocked OpenAI transport.
+    """
+    client = LLMClient(
+        LLMClientConfig(api_key="test", model="timur_model", base_url="http://test/v1", max_retries=0)
+    )
+    client._client = MagicMock()
+    request = httpx.Request("POST", "http://test/v1/chat/completions")
+    response = httpx.Response(
+        status,
+        request=request,
+        json={
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        },
+    )
+    client._client.chat.completions.create.side_effect = APIStatusError(
+        f"{status} {message}", response=response, body=None
+    )
+    return client
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_context_rejection_status_codes_raise_context_error(status: int) -> None:
+    """An oversized prompt rejected with 413 or 422 takes the same fallback as 400.
+
+    Args:
+        status: HTTP status of the rejection.
+    """
+    client = _client_rejecting_with(status, "This model's maximum context length is 262144 tokens")
+    with pytest.raises(SummaryContextError):
+        client.call("Шаблон.", "текст", require_complete=True)
+
+
+def test_unrelated_rejection_is_not_a_context_error() -> None:
+    """A 400 about something else keeps the generic API error path."""
+    client = _client_rejecting_with(400, "Invalid temperature")
+    with pytest.raises(RuntimeError):
+        client.call("Шаблон.", "текст", require_complete=True)
+
+
+def test_context_rejection_without_require_complete_keeps_generic_error() -> None:
+    """Consumers that do not ask for complete output are not mapped to SummaryContextError."""
+    client = _client_rejecting_with(400, "This model's maximum context length is 262144 tokens")
+    with pytest.raises(RuntimeError):
+        client.call("Шаблон.", "текст")

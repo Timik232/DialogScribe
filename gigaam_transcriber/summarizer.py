@@ -467,7 +467,8 @@ class LLMClient:
 
             except APIError as e:
                 status = getattr(e, "status_code", None)
-                if require_complete and status == 400:
+                # Gateways report an oversized prompt as 400, 413 or 422.
+                if require_complete and status in (400, 413, 422):
                     code = getattr(e, "code", None)
                     message = str(e).lower()
                     if code == "context_length_exceeded" or any(
