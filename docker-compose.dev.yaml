@@ -8,14 +8,12 @@ services:
     ports:
       - "7860:7860"
     environment:
-      # Transcription via Mistral Voxtral
-      - MISTRAL_API_KEY=${MISTRAL_API_KEY:-}
-      - ASR_URL=https://api.mistral.ai
-      - ASR_MODEL=voxtral-mini-latest
-      # LLM for summary / insights / chat (Mistral OpenAI-compat)
+      # Transcription via the LiteLLM ASR gateway (URL/model defaults live in
+      # the app; the key comes from LLM_API_KEY / LITELLM_API_KEY).
+      # LLM for summary / insights / chat (OpenAI-compatible API)
       - LLM_API_KEY=${LLM_API_KEY:-}
-      - LLM_BASE_URL=https://api.mistral.ai/v1
-      - LLM_MODEL=mistral-small-latest
+      - LLM_BASE_URL=${LLM_BASE_URL:-https://api.openai.com/v1}
+      - LLM_MODEL=${LLM_MODEL:-gpt-4.1}
       # Auth — dev-only secrets MUST come from the operator's environment
       # (.env.dev, gitignored). No committed defaults: compose refuses to
       # start without explicit values.

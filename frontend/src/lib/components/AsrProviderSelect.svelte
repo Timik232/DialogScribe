@@ -36,7 +36,6 @@
 
 <select {id} class={selectClass} bind:value={provider} onchange={save} disabled={loading}>
 	<option value="litellm">GigaAM</option>
-	<option value="mistral">Mistral</option>
 </select>
 {#if feedback}
 	<span class="asr-feedback" class:success={feedback.type === 'success'} class:error={feedback.type === 'error'}>
