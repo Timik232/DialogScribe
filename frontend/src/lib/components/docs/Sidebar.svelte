@@ -35,7 +35,7 @@
 </script>
 
 {#if mobileOpen}
-	<div class="sidebar-overlay" onclick={() => mobileOpen = false} role="button" tabindex="-1"></div>
+	<div class="sidebar-overlay" onclick={() => mobileOpen = false} aria-hidden="true"></div>
 {/if}
 
 <button class="sidebar-toggle" onclick={() => mobileOpen = !mobileOpen} aria-label="Навигация по документации">

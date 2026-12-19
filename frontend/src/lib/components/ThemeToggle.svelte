@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 
-	let theme: 'light' | 'dark';
+	let theme = $state<'light' | 'dark'>('light');
 
 	try {
 		const stored = localStorage.getItem('theme');
@@ -37,7 +37,7 @@
 	}
 </script>
 
-<button class="theme-toggle" on:click={toggle} title="Переключить тему">
+<button class="theme-toggle" onclick={toggle} title="Переключить тему">
 	{#if theme === 'light'}
 		<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
 			<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>

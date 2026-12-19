@@ -26,11 +26,12 @@
 	});
 </script>
 
-{#if $authStore.loading && !isPublicRoute($page.url.pathname)}
-{:else if isPublicRoute($page.url.pathname)}
-	{@render children()}
-{:else}
-	<AppShell>
+{#if !($authStore.loading && !isPublicRoute($page.url.pathname))}
+	{#if isPublicRoute($page.url.pathname)}
 		{@render children()}
-	</AppShell>
+	{:else}
+		<AppShell>
+			{@render children()}
+		</AppShell>
+	{/if}
 {/if}

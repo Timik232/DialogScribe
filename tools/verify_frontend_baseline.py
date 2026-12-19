@@ -9,42 +9,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-KNOWN_ERRORS = Counter(
-    {
-        (
-            "src/routes/autoflow/+page.svelte",
-            "Argument of type 'string | undefined' is not assignable to parameter of type 'string'.",
-        ): 3,
-        (
-            "src/routes/live-hints/+page.svelte",
-            "Type 'Record<string, unknown> | { text: string; speaker: string; timestamp: number; }' is not assignable to type '{ text: string; speaker: string; timestamp: number; }'.",
-        ): 1,
-        (
-            "src/routes/live-hints/+page.svelte",
-            "Type 'Record<string, unknown>' is missing the following properties from type '{ text: string; speaker: string; timestamp: number; }': text, speaker, timestamp",
-        ): 1,
-        (
-            "src/routes/live-hints/+page.svelte",
-            'Type \'(Record<string, unknown> | { hint_type: "tactical" | "strategic" | "warning" | "analytical" | "argumentative" | "navigational"; text: string; priority: "critical" | "high" | "medium" | "low"; hint_id?: string | undefined; rationale?: string | undefined; })[]\' is not assignable to type \'{ hint_type: "tactical" | "strategic" | "warning" | "analytical" | "argumentative" | "navigational"; text: string; priority: "critical" | "high" | "medium" | "low"; hint_id?: string | undefined; rationale?: string | undefined; }[]\'.',
-        ): 1,
-        (
-            "src/routes/live-hints/+page.svelte",
-            "Type '{ text: string; speaker: string; timestamp: number; }[]' is not assignable to type 'Segment[]'.",
-        ): 1,
-        (
-            "src/routes/templates/+page.svelte",
-            "This import uses a '.ts' extension to resolve to an input TypeScript file, but will not be rewritten during emit because it is not a relative path.",
-        ): 1,
-        (
-            "src/routes/transcribe/+page.svelte",
-            "Argument of type 'string | undefined' is not assignable to parameter of type 'string'.",
-        ): 3,
-        (
-            "src/routes/transcriptions/+page.svelte",
-            "'selectedDetail' is possibly 'null'.",
-        ): 1,
-    }
-)
+KNOWN_ERRORS: Counter[tuple[str, str]] = Counter()
 
 MACHINE_ERROR = re.compile(
     r'^\d+ ERROR ("(?:[^"\\]|\\.)*") \d+:\d+ ("(?:[^"\\]|\\.)*")$'

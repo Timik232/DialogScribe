@@ -950,28 +950,6 @@
 		font-size: 0.75rem;
 	}
 
-	.summary-content {
-		font-size: 0.875rem;
-		line-height: 1.7;
-		color: var(--color-text);
-	}
-
-	.summary-content :global(h1),
-	.summary-content :global(h2),
-	.summary-content :global(h3) {
-		margin-top: 1rem;
-		margin-bottom: 0.5rem;
-	}
-
-	.summary-content :global(ul),
-	.summary-content :global(ol) {
-		margin-left: 1.25rem;
-		margin-bottom: 0.5rem;
-	}
-
-	.summary-content :global(p) {
-		margin-bottom: 0.5rem;
-	}
 
 	.mindmap-wrapper {
 		background-color: var(--color-bg);

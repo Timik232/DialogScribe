@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { autofocus } from '$lib/actions/autofocus';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { authStore } from '$lib/stores/auth';
@@ -57,11 +58,11 @@
 					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
 				</span>
 				<input
+					use:autofocus
 					type="text"
 					bind:value={loginValue}
 					placeholder="Email или имя пользователя"
 					required
-					autofocus
 					disabled={loading}
 				/>
 			</div>

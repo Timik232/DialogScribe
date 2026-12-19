@@ -411,7 +411,18 @@
 	{:else}
 		<div class="grid">
 			{#each transcriptions as item (item.id)}
-				<div class="card transcription-card" onclick={() => openDetail(item.id)} role="button" tabindex="0">
+				<div
+					class="card transcription-card"
+					role="button"
+					tabindex="0"
+					onclick={() => openDetail(item.id)}
+					onkeydown={(e) => {
+						if (e.key === 'Enter' || e.key === ' ') {
+							e.preventDefault();
+							openDetail(item.id);
+						}
+					}}
+				>
 					<h3 class="card-title">{item.title}</h3>
 					<div class="card-meta">
 						<span class="badge">{formatDateTime(item.created_at)}</span>
@@ -435,8 +446,17 @@
 
 	{#if selectedId}
 		{#if selectedDetail}
-		<div class="overlay" onclick={closeDetail}>
-			<div class="form-card" onclick={(e) => e.stopPropagation()}>
+		<div
+			class="overlay"
+			role="presentation"
+			onclick={(e) => {
+				if (e.target === e.currentTarget) closeDetail();
+			}}
+			onkeydown={(e) => {
+				if (e.key === 'Escape') closeDetail();
+			}}
+		>
+			<div class="form-card">
 				<div class="overlay-header">
 					<h2>Расшифровка</h2>
 					<button class="close-btn" onclick={closeDetail}>✕</button>
@@ -449,12 +469,12 @@
 				</p>
 
 				<div class="field">
-					<label>Название</label>
-					<input type="text" class="input" bind:value={editTitle} />
+					<label for="tr-edit-title">Название</label>
+					<input id="tr-edit-title" type="text" class="input" bind:value={editTitle} />
 				</div>
 
 				<div class="field" style="position: relative;">
-					<label>Текст</label>
+					<label for="tr-edit-text">Текст</label>
 					<button class="copy-btn" onclick={copyFullText} title="Копировать">
 						{#if copySuccess}
 							<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -467,12 +487,12 @@
 							</svg>
 						{/if}
 					</button>
-					<textarea class="input" bind:value={editText} rows="15" style="resize: vertical;"></textarea>
+					<textarea id="tr-edit-text" class="input" bind:value={editText} rows="15" style="resize: vertical;"></textarea>
 				</div>
 
 				{#if selectedDetail.analysis_text}
 					<div class="analysis-section" style="position: relative;">
-						<label>Анализ</label>
+						<span class="field-label">Анализ</span>
 						<button class="copy-btn" onclick={copyAnalysisText} title="Копировать">
 							{#if copyAnalysisSuccess}
 								<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -491,7 +511,7 @@
 
 				{#if analysisPolling}
 					<div class="analysis-section" style="opacity: 0.7;">
-						<label>Анализ ⏳</label>
+						<span class="field-label">Анализ ⏳</span>
 						<div class="analysis-content" style="color: var(--color-muted);">Анализ выполняется, подождите...</div>
 					</div>
 				{/if}
@@ -534,6 +554,7 @@
 						<button
 							class="btn"
 							onclick={async () => {
+								if (!selectedDetail) return;
 								await navigator.clipboard.writeText(`${window.location.origin}/share/${selectedDetail.share_id}`);
 								showToast('Ссылка скопирована!');
 							}}
@@ -590,8 +611,17 @@
 			</div>
 		</div>
 		{:else}
-			<div class="overlay" onclick={closeDetail}>
-				<div class="form-card" onclick={(e) => e.stopPropagation()}>
+			<div
+				class="overlay"
+				role="presentation"
+				onclick={(e) => {
+					if (e.target === e.currentTarget) closeDetail();
+				}}
+				onkeydown={(e) => {
+					if (e.key === 'Escape') closeDetail();
+				}}
+			>
+				<div class="form-card">
 					<div class="overlay-header">
 						<h2>Загрузка…</h2>
 						<button class="close-btn" onclick={closeDetail}>✕</button>
@@ -848,7 +878,7 @@
 		border-color: var(--color-cta);
 	}
 
-	.analysis-section label {
+	.analysis-section .field-label {
 		font-size: 0.8125rem;
 		color: var(--color-muted);
 		font-weight: 500;

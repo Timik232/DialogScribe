@@ -337,16 +337,4 @@
 		margin-top: 0.75rem;
 	}
 
-	.asr-msg {
-		font-size: 0.8125rem;
-		margin-top: 0.5rem;
-	}
-
-	.asr-msg-success {
-		color: #38a169;
-	}
-
-	.asr-msg-error {
-		color: #e53e3e;
-	}
 </style>

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { fetchApi } from '$lib/services/api.ts';
+	import { fetchApi } from '$lib/services/api';
 	import { authStore } from '$lib/stores/auth';
 	import { onMount } from 'svelte';
 
@@ -254,7 +254,19 @@
 	{:else}
 		<div class="grid">
 			{#each templates as t (t.slug)}
-				<div class="card template-card" onclick={() => viewingTemplate = t}>
+				<div
+					class="card template-card"
+					role="button"
+					tabindex="0"
+					onclick={() => viewingTemplate = t}
+					onkeydown={(e) => {
+						if (e.target !== e.currentTarget) return;
+						if (e.key === 'Enter' || e.key === ' ') {
+							e.preventDefault();
+							viewingTemplate = t;
+						}
+					}}
+				>
 					<div class="card-head">
 						<span class="card-title">
 							{#if t.emoji}<span class="card-emoji">{t.emoji}</span>{/if}
@@ -515,6 +527,7 @@
 		line-height: 1.45;
 		display: -webkit-box;
 		-webkit-line-clamp: 2;
+		line-clamp: 2;
 		-webkit-box-orient: vertical;
 		overflow: hidden;
 	}
