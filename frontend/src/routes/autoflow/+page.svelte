@@ -611,26 +611,35 @@
 									[{formatTimestamp(seg.start)} – {formatTimestamp(seg.end)}]
 								</span>
 								{#if seg.speaker}
-									{#if editingSpeaker === seg.speaker}
+									{@const speaker = seg.speaker}
+									{#if editingSpeaker === speaker}
 										<input
 											class="speaker-input"
 											type="text"
 											bind:value={editingSpeakerValue}
-											placeholder={seg.speaker}
+											placeholder={speaker}
 											onkeydown={(e) => {
-												if (e.key === 'Enter') saveSpeakerName(seg.speaker);
+												if (e.key === 'Enter') saveSpeakerName(speaker);
 												if (e.key === 'Escape') cancelSpeakerEdit();
 											}}
-											onblur={() => saveSpeakerName(seg.speaker)}
+											onblur={() => saveSpeakerName(speaker)}
 										/>
 									{:else}
 										<span
 											class="speaker-badge clickable"
-											style="color: {speakerColor(seg.speaker)}; border-color: {speakerColor(seg.speaker)}"
-											onclick={() => startSpeakerEdit(seg.speaker)}
+											role="button"
+											tabindex="0"
+											style="color: {speakerColor(speaker)}; border-color: {speakerColor(speaker)}"
+											onclick={() => startSpeakerEdit(speaker)}
+											onkeydown={(e) => {
+												if (e.key === 'Enter' || e.key === ' ') {
+													e.preventDefault();
+													startSpeakerEdit(speaker);
+												}
+											}}
 											title="Нажмите чтобы переименовать"
 										>
-											{speakerNames[seg.speaker] || seg.speaker}
+											{speakerNames[speaker] || speaker}
 										</span>
 									{/if}
 								{/if}
@@ -1082,15 +1091,6 @@
 		font-size: 0.9375rem;
 	}
 
-	.summary-content {
-		background-color: var(--color-bg);
-		border-radius: var(--radius-sm);
-		padding: 1rem;
-		font-size: 0.9375rem;
-		line-height: 1.7;
-		max-height: 500px;
-		overflow-y: auto;
-	}
 
 	.mindmap-wrapper {
 		background-color: var(--color-bg);

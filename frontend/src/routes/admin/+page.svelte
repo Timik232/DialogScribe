@@ -321,13 +321,22 @@
 </div>
 
 {#if limitModal}
-	<div class="modal-overlay" onclick={() => (limitModal = null)}>
-		<div class="modal" onclick={(e) => e.stopPropagation()}>
+	<div
+		class="modal-overlay"
+		role="presentation"
+		onclick={(e) => {
+			if (e.target === e.currentTarget) limitModal = null;
+		}}
+		onkeydown={(e) => {
+			if (e.key === 'Escape') limitModal = null;
+		}}
+	>
+		<div class="modal">
 			<h2>Лимит для {limitModal.username}</h2>
 
 			<div class="form-group">
-				<label>Тип лимита</label>
-				<select bind:value={limitModal.limitType}>
+				<label for="limit-type">Тип лимита</label>
+				<select id="limit-type" bind:value={limitModal.limitType}>
 					<option value="transcription_minutes">Транскрипция (минуты)</option>
 					<option value="llm_call">LLM вызовы</option>
 					<option value="file_upload">Загрузки файлов</option>
@@ -335,13 +344,13 @@
 			</div>
 
 			<div class="form-group">
-				<label>Максимальное значение</label>
-				<input type="number" bind:value={limitModal.maxValue} min="0" step="1" />
+				<label for="limit-max">Максимальное значение</label>
+				<input id="limit-max" type="number" bind:value={limitModal.maxValue} min="0" step="1" />
 			</div>
 
 			<div class="form-group">
-				<label>Период</label>
-				<select bind:value={limitModal.period}>
+				<label for="limit-period">Период</label>
+				<select id="limit-period" bind:value={limitModal.period}>
 					<option value="daily">День</option>
 					<option value="monthly">Месяц</option>
 				</select>

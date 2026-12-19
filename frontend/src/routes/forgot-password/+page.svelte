@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { autofocus } from '$lib/actions/autofocus';
 	import { forgotPassword } from '$lib/services/auth';
 
 	let email = $state('');
@@ -47,11 +48,11 @@
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
 					</span>
 					<input
+						use:autofocus
 						type="email"
 						bind:value={email}
 						placeholder="Email"
 						required
-						autofocus
 						disabled={loading}
 					/>
 				</div>

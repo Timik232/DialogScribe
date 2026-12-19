@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { autofocus } from '$lib/actions/autofocus';
 	import { authStore } from '$lib/stores/auth';
 
 	let email = $state('');
@@ -52,11 +53,11 @@
 			<form onsubmit={handleSubmit}>
 				<div class="field">
 					<input
+						use:autofocus
 						type="email"
 						bind:value={email}
 						placeholder="Email"
 						required
-						autofocus
 						disabled={loading}
 					/>
 				</div>

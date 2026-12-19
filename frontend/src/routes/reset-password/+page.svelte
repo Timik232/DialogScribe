@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { autofocus } from '$lib/actions/autofocus';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { resetPassword } from '$lib/services/auth';
@@ -67,12 +68,12 @@
 						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
 					</span>
 					<input
+						use:autofocus
 						type="password"
 						bind:value={newPassword}
 						placeholder="Новый пароль (мин. 8 символов)"
 						required
 						minlength={8}
-						autofocus
 						disabled={loading}
 					/>
 				</div>
