@@ -107,7 +107,7 @@ class AudioProcessingError(TranscriberError):
 
 
 class ASRError(TranscriberError):
-    """Ошибка при обращении к облачному ASR сервису (Mistral)."""
+    """Ошибка при обращении к облачному ASR сервису (LiteLLM-шлюз)."""
 
     def __init__(self, message: str, cause: Optional[Exception] = None):
         self.cause = cause

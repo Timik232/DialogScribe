@@ -2,11 +2,11 @@
 
 [DialogScribe](https://github.com/Timik232/DialogScribe) — веб-приложение для транскрипции аудио и видео с анализом на базе LLM.
 
-Транскрипция выполняется через **Mistral Voxtral API**, диаризация спикеров — через **pyannote** (локально, GPU), аналитика (саммари, майндмапы, инсайты, чат) — через **OpenAI-совместимый API**.
+Транскрипция выполняется через **LiteLLM-шлюз (GigaAM)**, диаризация спикеров — через **pyannote** (локально, GPU), аналитика (саммари, майндмапы, инсайты, чат) — через **OpenAI-совместимый API**.
 
 ## Возможности
 
-- **Транскрипция** аудио и видео через Mistral Voxtral (облачная ASR)
+- **Транскрипция** аудио и видео через LiteLLM-шлюз (GigaAM, облачная ASR)
 - **Диаризация спикеров** через pyannote/speaker-diarization-3.1 (локально, NVIDIA GPU)
 - **Аналитика на базе LLM**: саммари, майндмапы, инсайты, чат с транскрипцией
 - **Веб-интерфейс** на SvelteKit с авторизацией пользователей
@@ -30,7 +30,7 @@
 │  ↳ /v1/audio/transcriptions (OpenAI-формат)  │
 │  ↳ Auth, Admin, Exports, Templates, Usage    │
 ├─────────────────────────────────────────────┤
-│  Mistral Voxtral API (ASR)    ← облако       │
+│  LiteLLM-шлюз (GigaAM, ASR)   ← облако       │
 │  OpenAI-compatible LLM API    ← облако       │
 │  pyannote diarization         ← локально, GPU│
 ├─────────────────────────────────────────────┤
@@ -64,10 +64,10 @@ cp .env.example .env
 Отредактируйте `.env`:
 
 ```env
-# ASR — Mistral Voxtral
-MISTRAL_API_KEY=your_mistral_api_key_here
-ASR_URL=https://api.mistral.ai
-ASR_MODEL=voxtral-mini-latest
+# ASR — LiteLLM-шлюз (GigaAM)
+LITELLM_API_KEY=your_litellm_api_key_here
+LITELLM_URL=https://litellm.komolov.synology.me
+LITELLM_MODEL=gigaamv3-generation
 
 # Диаризация — pyannote (локально)
 HF_TOKEN=your_huggingface_token_here
@@ -137,7 +137,7 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `POST /api/chat` | Чат с контекстом транскрипции |
 | `WS /api/live-hints/ws` | Live-подсказки в реальном времени (WebSocket; JWT в первом текстовом кадре; ошибки протокола — close-коды 44xx) |
 | `WS /api/autoflow/ws` | Автопоток транскрипции+аналитики (WebSocket; JWT в первом текстовом кадре; лимиты — terminal-событие `limit_exceeded`) |
-| `GET/PUT /api/settings/asr-provider` | Настройка ASR-провайдера пользователя (mistral/litellm, по умолчанию litellm) |
+| `GET/PUT /api/settings/asr-provider` | Настройка ASR-провайдера пользователя (litellm; легаси-значения резолвятся в litellm) |
 | `GET /api/models` | Список доступных LLM-моделей |
 | `/api/saved-transcriptions` | CRUD сохранённых транскрипций + share-ссылки (`/api/share/{share_id}` — публичный доступ без auth) |
 | `POST /api/meeting-prep` | Подготовка к встрече (LLM) |
@@ -153,9 +153,9 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 
 | Переменная | Описание | По умолчанию |
 |------------|----------|--------------|
-| `MISTRAL_API_KEY` | Ключ API Mistral для ASR | — |
-| `ASR_URL` | URL API Mistral | `https://api.mistral.ai` |
-| `ASR_MODEL` | Модель ASR | `voxtral-mini-latest` |
+| `LITELLM_API_KEY` | Ключ ASR-шлюза (fallback: `LLM_API_KEY`) | — |
+| `LITELLM_URL` | URL LiteLLM-шлюза для ASR | `https://litellm.komolov.synology.me` |
+| `LITELLM_MODEL` | Модель ASR | `gigaamv3-generation` |
 | `HF_TOKEN` | HuggingFace токен (pyannote) | — |
 | `LLM_BASE_URL` | URL OpenAI-совместимого API | `https://api.openai.com/v1` |
 | `LLM_MODEL` | Модель LLM по умолчанию | `gpt-4.1` |
@@ -226,9 +226,9 @@ DialogScribe/
 │   ├── saved_transcriptions.py# Сохранённые транскрипции
 │   └── settings.py            # Настройки пользователя (ASR-провайдер)
 ├── gigaam_transcriber/        # Ядро транскрипции
-│   ├── transcriber.py         # GigaAMTranscriber → MistralASRClient
+│   ├── transcriber.py         # GigaAMTranscriber → LiteLLMASRClient
 │   ├── diarization.py         # pyannote диаризация
-│   ├── mistral_client.py      # Клиент Mistral Voxtral API
+│   ├── litellm_client.py      # Клиент LiteLLM-шлюза (GigaAM)
 │   └── ...
 ├── alembic/                   # Миграции БД
 ├── vault/                     # Конфигурация Vault Agent

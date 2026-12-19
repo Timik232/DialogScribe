@@ -137,12 +137,12 @@ class _ProviderSession:
 
     Contract (fixes CQ-H2 — the shared AsyncClient crossing loops/threads):
 
-    - Async-native providers (LiteLLM, FallbackASRProvider) execute every
-      method on a single dedicated event loop owned by this session. That loop
-      is the only place the provider's ``httpx.AsyncClient`` is created, used
-      and closed, so a client never crosses loops or worker threads.
-    - Sync providers (Mistral) are called directly on the calling thread, and
-      via ``asyncio.to_thread`` when reached through async dispatch.
+    - Async-native providers (LiteLLM) execute every method on a single
+      dedicated event loop owned by this session. That loop is the only place
+      the provider's ``httpx.AsyncClient`` is created, used and closed, so a
+      client never crosses loops or worker threads.
+    - Sync providers are called directly on the calling thread, and via
+      ``asyncio.to_thread`` when reached through async dispatch.
     - Chunk fan-out runs under a bounded semaphore (async providers) or a
       bounded ThreadPoolExecutor (sync providers); result order is preserved.
     - ``close()`` runs exactly once — even on failure or cancellation — and

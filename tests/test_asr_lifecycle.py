@@ -343,8 +343,8 @@ class TestExactlyOnceClose:
         with pytest.raises(ASRError, match="closed"):
             asyncio.run(provider.transcribe(str(audio)))
 
-    def test_mistral_close_is_idempotent_and_guards(self, tmp_path):
-        # Mistral-провайдер удалён; проверяем, что фабрика не создаёт его
+    def test_removed_provider_preference_resolves_to_default(self, tmp_path):
+        # Провайдер 'mistral' удалён: фабрика резолвит легаси-значение в дефолтный
         from gigaam_transcriber.asr_provider import get_asr_provider
 
         provider = get_asr_provider("mistral")
