@@ -449,7 +449,7 @@
 						<span class="badge info-badge">{result.segments.length} сегментов</span>
 					</div>
 					<button
-						class="btn btn-secondary clear-btn"
+						class="btn btn-secondary btn-sm"
 						onclick={clearResult}
 						title="Убрать результат с этой страницы"
 					>
@@ -719,7 +719,7 @@
 		flex-wrap: wrap;
 	}
 
-	.clear-btn {
+	.btn-sm {
 		padding: 0.25rem 0.625rem;
 		font-size: 0.75rem;
 	}
