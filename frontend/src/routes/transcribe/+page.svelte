@@ -235,6 +235,16 @@
 		}
 	}
 
+	// Убирает результат со страницы и из localStorage (store) — иначе он вернётся
+	// при следующем заходе. Сохранённая копия в истории расшифровок не трогается.
+	function clearResult(): void {
+		result = null;
+		saved = false;
+		speakerNames = {};
+		activeTab = 'segments';
+		transcriptionStore.clear();
+	}
+
 	function startSpeakerEdit(speaker: string): void {
 		editingSpeaker = speaker;
 		editingSpeakerValue = speakerNames[speaker] || '';
@@ -432,10 +442,19 @@
 		<section class="card results-section">
 			<div class="results-header">
 				<h2>Результат</h2>
-				<div class="info-bar">
-					<span class="badge info-badge">{formatDuration(result.duration)}</span>
-					<span class="badge info-badge">{result.language}</span>
-					<span class="badge info-badge">{result.segments.length} сегментов</span>
+				<div class="results-actions">
+					<div class="info-bar">
+						<span class="badge info-badge">{formatDuration(result.duration)}</span>
+						<span class="badge info-badge">{result.language}</span>
+						<span class="badge info-badge">{result.segments.length} сегментов</span>
+					</div>
+					<button
+						class="btn btn-secondary btn-sm"
+						onclick={clearResult}
+						title="Убрать результат с этой страницы"
+					>
+						Очистить
+					</button>
 				</div>
 			</div>
 
@@ -691,6 +710,18 @@
 		display: flex;
 		gap: 0.5rem;
 		flex-wrap: wrap;
+	}
+
+	.results-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		flex-wrap: wrap;
+	}
+
+	.btn-sm {
+		padding: 0.25rem 0.625rem;
+		font-size: 0.75rem;
 	}
 
 	.info-badge {
