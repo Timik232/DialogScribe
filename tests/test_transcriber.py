@@ -1,7 +1,7 @@
 """
 Тесты для модуля transcriber (основной класс). 
 
-Тестирует GigaAMTranscriber, использующий Mistral Voxtral API.
+Тестирует GigaAMTranscriber, использующий LiteLLM-шлюз (GigaAM).
 """
 
 import os
@@ -222,7 +222,7 @@ class TestCreateTranscriberFunction:
 
 
 class TestGigaAMTranscriberMocked:
-    """Тесты с моками (без реальных запросов к Mistral API)."""
+    """Тесты с моками (без реальных запросов к ASR API)."""
 
     @pytest.fixture
     def mock_transcriber(self):

@@ -231,8 +231,9 @@ class AudioAdapter:
         """Convert raw WebM audio to WAV via ffmpeg and send to ASR.
 
         MediaRecorder with timeslice produces partial WebM fragments that lack
-        proper container headers, causing Mistral to reject them.  Converting to
-        WAV via ffmpeg produces a valid, self-contained audio file.
+        proper container headers, causing the ASR gateway to reject them.
+        Converting to WAV via ffmpeg produces a valid, self-contained audio
+        file.
 
         The ffmpeg subprocess and file IO run in a worker thread
         (:func:`asyncio.to_thread`) so the event loop is never blocked.

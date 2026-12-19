@@ -28,12 +28,6 @@ def temp_dir() -> Generator[Path, None, None]:
 
 
 @pytest.fixture(scope="session")
-def has_api_key() -> bool:
-    """Проверка наличия Mistral API ключа."""
-    return os.getenv("MISTRAL_API_KEY") is not None
-
-
-@pytest.fixture(scope="session")
 def has_hf_token() -> bool:
     """Проверка наличия HuggingFace токена."""
     return os.getenv("HF_TOKEN") is not None
@@ -97,7 +91,7 @@ def pytest_configure(config):
         "markers", "requires_hf_token: marks tests that require HuggingFace token"
     )
     config.addinivalue_line(
-        "markers", "requires_model: marks tests that require Mistral API access"
+        "markers", "requires_model: marks tests that require live ASR model access"
     )
 
 

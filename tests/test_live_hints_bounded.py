@@ -310,7 +310,7 @@ class TestRetrySingleOwner:
         provider = MagicMock()
         provider.transcribe_raw = AsyncMock(side_effect=failing_transcribe)
 
-        def fake_factory(preference=None, fallback=True, max_retries=None):
+        def fake_factory(preference=None, max_retries=None):
             captured["max_retries"] = max_retries
             return provider
 
@@ -372,7 +372,7 @@ class TestRetrySingleOwner:
         from gigaam_transcriber.asr_provider import get_asr_provider
         from gigaam_transcriber.litellm_client import LiteLLMASRClient
 
-        provider = get_asr_provider("litellm", fallback=False, max_retries=0)
+        provider = get_asr_provider("litellm", max_retries=0)
         assert isinstance(provider, LiteLLMASRClient)
         assert provider._max_retries == 0
 

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import tempfile
 import time
@@ -14,6 +15,8 @@ from gigaam_transcriber.asr_provider import ASRProvider, DEFAULT_ASR_PROVIDER, _
 from gigaam_transcriber.auth import get_current_user
 from gigaam_transcriber.database import get_db
 from gigaam_transcriber.models import User, UserSettings
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -42,6 +45,13 @@ async def get_asr_provider(
     try:
         stored = ASRProvider(settings.asr_provider)
     except ValueError:
+        # Legacy/removed provider value in saved settings: fall back to the
+        # default with ONE warning line — never an error on settings load.
+        logger.warning(
+            "Unknown ASR provider %r in saved settings, using default %s",
+            settings.asr_provider,
+            DEFAULT_ASR_PROVIDER.value,
+        )
         stored = DEFAULT_ASR_PROVIDER
     return ASRProviderResponse(provider=stored)
 
@@ -95,7 +105,7 @@ async def _probe_provider(provider, test_path: str) -> tuple[bool, int]:
 
 @router.get("/asr-test")
 async def asr_test(user: User = Depends(get_current_user)):
-    """Test both ASR providers independently with a 1s silence WAV."""
+    """Test each ASR provider independently with a 1s silence WAV."""
     sr = 16000
     audio = np.zeros(int(sr * 1.0), dtype="float32")
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
@@ -104,7 +114,7 @@ async def asr_test(user: User = Depends(get_current_user)):
 
     results = {}
 
-    for provider_enum in (ASRProvider.MISTRAL, ASRProvider.LITELLM):
+    for provider_enum in ASRProvider:
         provider = None
         start = time.monotonic()
         try:

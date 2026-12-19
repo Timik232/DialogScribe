@@ -1,6 +1,7 @@
 """Task 12 / CQ-H5: /api/settings router — auth, scoping, enum validation, default."""
 
 import asyncio
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -79,8 +80,8 @@ class TestSettingsRouter:
 
         assert resp.status_code == 422
 
-    def test_get_maps_legacy_mistral_to_default(self, client, unique_user):
-        """Сохранённое легаси-значение 'mistral' отдаётся как litellm."""
+    def test_get_maps_legacy_mistral_to_default(self, client, unique_user, caplog):
+        """Сохранённое легаси-значение 'mistral' → дефолтный провайдер, 200, одно предупреждение."""
         from gigaam_transcriber.models import UserSettings
 
         # Вставляем строку с легаси-значением напрямую через сессию приложения
@@ -93,10 +94,36 @@ class TestSettingsRouter:
 
         asyncio.run(_seed())
 
-        resp = client.get("/api/settings/asr-provider")
+        with caplog.at_level(logging.WARNING, logger="routers.settings"):
+            resp = client.get("/api/settings/asr-provider")
 
         assert resp.status_code == 200
         assert resp.json() == {"provider": "litellm"}
+        warnings = [r.getMessage() for r in caplog.records if r.name == "routers.settings"]
+        assert len(warnings) == 1
+        assert "\n" not in warnings[0]
+        assert len(warnings[0]) <= 300
+
+    def test_asr_test_probes_every_registered_provider(self, client, unique_user, monkeypatch):
+        """GET /api/settings/asr-test опрашивает все актуальные провайдеры без падений."""
+        import routers.settings as settings_router
+
+        class _StubProvider:
+            async def transcribe(self, path, **kwargs):
+                return "ok"
+
+            async def close(self):
+                pass
+
+        stub = _StubProvider()
+        monkeypatch.setattr(settings_router, "_create_provider", lambda enum: stub)
+
+        resp = client.get("/api/settings/asr-test")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert list(body) == ["litellm"]
+        assert body["litellm"]["ok"] is True
 
     def test_settings_are_user_scoped(self, client, unique_user):
         """Строка настроек одного юзера не видна другому: GET отдаёт default."""

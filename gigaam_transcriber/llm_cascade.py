@@ -18,9 +18,10 @@ from gigaam_transcriber.summarizer import LLMClient, LLMClientConfig
 logger = logging.getLogger(__name__)
 
 
-# Default model names (can be overridden via env vars)
-DEFAULT_CLASSIFIER_MODEL = os.getenv("LLM_CLASSIFIER_MODEL", "mistral-small-latest")
-DEFAULT_ADVISOR_MODEL = os.getenv("LLM_ADVISOR_MODEL", "mistral-small-latest")
+# Model names for the two layers (env-overridable). When unset, the shared
+# LLM default from LLMClientConfig (LLM_MODEL / DEFAULT_MODEL) applies.
+DEFAULT_CLASSIFIER_MODEL = os.getenv("LLM_CLASSIFIER_MODEL", "")
+DEFAULT_ADVISOR_MODEL = os.getenv("LLM_ADVISOR_MODEL", "")
 
 
 # ─── Layer 1: Classification ────────────────────────────────────

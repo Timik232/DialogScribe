@@ -1,34 +1,16 @@
-"""ASR Provider abstraction layer — base class, enum, factory with auto-fallback."""
+"""ASR Provider abstraction layer — base class, enum, factory."""
 
 from __future__ import annotations
 
 import abc
-import asyncio
 import enum
-import inspect
 import logging
-import os
 from collections.abc import Awaitable
 from typing import Any
 
-from .data_models import TranscriptionResult, TranscriptionSegment
+from .data_models import TranscriptionSegment
 
 logger = logging.getLogger(__name__)
-
-
-async def invoke_provider(provider: Any, method_name: str, *args: Any, **kwargs: Any) -> Any:
-    """Invoke a provider method from async code (the adapter contract).
-
-    Async-native providers (LiteLLM and everything wrapping them, e.g.
-    :class:`FallbackASRProvider`) are ``await``-ed directly on the running
-    event loop — that loop is the only place their ``httpx.AsyncClient`` is
-    ever created, used and closed. Sync providers (Mistral) are executed in a
-    worker thread via :func:`asyncio.to_thread` so the loop is never blocked.
-    """
-    method = getattr(provider, method_name)
-    if inspect.iscoroutinefunction(method):
-        return await method(*args, **kwargs)
-    return await asyncio.to_thread(method, *args, **kwargs)
 
 
 class ASRProvider(str, enum.Enum):
@@ -40,24 +22,20 @@ class ASRProvider(str, enum.Enum):
 # Single source of truth for the default provider: ORM default, factory, settings router and frontend all consume this.
 DEFAULT_ASR_PROVIDER: ASRProvider = ASRProvider.LITELLM
 
-# Legacy provider names that no longer exist as backends. Stored user
-# preferences with these values are silently routed to the default.
-LEGACY_ASR_PROVIDERS = {"mistral"}
-
 
 class ASRProviderBase(abc.ABC):
     """Abstract base for ASR providers.
 
     Every concrete provider must implement the four methods below. The
     contract is deliberately dual-mode: implementations may be ``async def``
-    (LiteLLM) or plain sync (Mistral), which is why the declared return types
+    (LiteLLM) or plain sync, which is why the declared return types
     are unions of the value and its awaitable — this keeps sync/async
     overrides type-compatible instead of lying about one of them.
 
     Callers MUST NOT ``await``/call these methods ad hoc. Dispatch goes
-    through :func:`invoke_provider` (async callers) or the operation-owned
-    ``_ProviderSession`` bridge in ``transcriber.py`` (sync callers) so that a
-    provider's HTTP client never crosses event loops or threads.
+    through the operation-owned ``_ProviderSession`` bridge in
+    ``transcriber.py`` so that a provider's HTTP client never crosses event
+    loops or threads.
     """
 
     @abc.abstractmethod
@@ -93,94 +71,6 @@ class ASRProviderBase(abc.ABC):
         """Release HTTP client resources. Must be idempotent (exactly-once)."""
 
 
-class FallbackASRProvider(ASRProviderBase):
-    """Wrapper that delegates to *primary* and falls back to *secondary* on failure.
-
-    Fallback is per-request only — the stored preference is never mutated.
-    """
-
-    async def _invoke(self, provider, method_name: str, *args, **kwargs):
-        return await invoke_provider(provider, method_name, *args, **kwargs)
-
-    def __init__(
-        self,
-        primary: ASRProviderBase,
-        secondary: ASRProviderBase,
-        primary_name: str,
-        secondary_name: str,
-    ) -> None:
-        self._primary = primary
-        self._secondary = secondary
-        self._primary_name = primary_name
-        self._secondary_name = secondary_name
-
-    async def transcribe(
-        self,
-        audio_path: str,
-        language: str | None = None,
-        diarization: bool = True,
-        denoise: bool = False,
-    ) -> str:
-        try:
-            return await self._invoke(
-                self._primary, "transcribe", audio_path,
-                language=language, diarization=diarization, denoise=denoise,
-            )
-        except Exception as primary_exc:
-            logger.warning(
-                "ASR primary provider %s failed (transcribe), falling back to %s: %s",
-                self._primary_name,
-                self._secondary_name,
-                primary_exc,
-            )
-            return await self._invoke(
-                self._secondary, "transcribe", audio_path,
-                language=language, diarization=diarization, denoise=denoise,
-            )
-
-    async def transcribe_raw(
-        self,
-        audio_bytes: bytes,
-        filename: str,
-        language: str | None = None,
-    ) -> str:
-        try:
-            return await self._invoke(self._primary, "transcribe_raw", audio_bytes, filename, language)
-        except Exception as primary_exc:
-            logger.warning(
-                "ASR primary provider %s failed (transcribe_raw), falling back to %s: %s",
-                self._primary_name,
-                self._secondary_name,
-                primary_exc,
-            )
-            return await self._invoke(self._secondary, "transcribe_raw", audio_bytes, filename, language)
-
-    async def transcribe_segments(
-        self,
-        audio_path: str,
-        segments: list[Any],
-        language: str | None = None,
-    ) -> list[TranscriptionSegment]:
-        try:
-            return await self._invoke(self._primary, "transcribe_segments", audio_path, segments, language)
-        except Exception as primary_exc:
-            logger.warning(
-                "ASR primary provider %s failed (transcribe_segments), falling back to %s: %s",
-                self._primary_name,
-                self._secondary_name,
-                primary_exc,
-            )
-            return await self._invoke(self._secondary, "transcribe_segments", audio_path, segments, language)
-
-    async def close(self) -> None:
-        """Close both underlying providers."""
-        for provider in (self._primary, self._secondary):
-            try:
-                await self._invoke(provider, "close")
-            except Exception:
-                logger.debug("Error closing provider %s", provider, exc_info=True)
-
-
 def _create_provider(name: ASRProvider, max_retries: int | None = None) -> ASRProviderBase:
     """Instantiate a concrete provider by enum value (lazy import).
 
@@ -199,41 +89,26 @@ def _create_provider(name: ASRProvider, max_retries: int | None = None) -> ASRPr
 
 def get_asr_provider(
     preference: str | None = None,
-    fallback: bool = True,
     max_retries: int | None = None,
 ) -> ASRProviderBase:
-    """Factory: return an ASR provider, optionally wrapping with fallback.
+    """Factory: return an ASR provider for *preference*.
 
     Args:
-        preference: Provider name string (``"mistral"`` or ``"litellm"``).
-            ``None`` defaults to ``"litellm"``.
-        fallback: If *True* (default), wraps the chosen provider in a
-            :class:`FallbackASRProvider` that retries with the other provider
-            when the primary fails.  Per-request only — never mutates stored
-            preference.
-        max_retries: Optional HTTP retry count forwarded to both providers.
+        preference: Provider name string (``"litellm"``). ``None`` defaults to
+            the default provider. Unknown or legacy names (e.g. removed
+            providers kept in saved user settings) resolve to the default
+            provider with ONE warning log line — never an error.
+        max_retries: Optional HTTP retry count forwarded to the provider.
 
     Returns:
         An :class:`ASRProviderBase` instance ready for use.
-
-    Raises:
-        ASRError: If both providers fail (when fallback is enabled).
     """
-    # Resolve preference → enum; legacy 'mistral' routes to the default
+    # Resolve preference → enum; unknown/legacy values route to the default
     pref = (preference or DEFAULT_ASR_PROVIDER.value).strip().lower()
-    if pref in LEGACY_ASR_PROVIDERS:
-        logger.warning("ASR provider %r was removed, defaulting to %s", preference, DEFAULT_ASR_PROVIDER.value)
-        primary_enum = DEFAULT_ASR_PROVIDER
-    else:
-        try:
-            primary_enum = ASRProvider(pref)
-        except ValueError:
-            logger.warning("Unknown ASR provider %r, defaulting to %s", preference, DEFAULT_ASR_PROVIDER.value)
-            primary_enum = DEFAULT_ASR_PROVIDER
+    try:
+        provider_enum = ASRProvider(pref)
+    except ValueError:
+        logger.warning("Unknown ASR provider %r, defaulting to %s", preference, DEFAULT_ASR_PROVIDER.value)
+        provider_enum = DEFAULT_ASR_PROVIDER
 
-    primary = _create_provider(primary_enum, max_retries)
-
-    if not fallback:
-        return primary
-
-    return primary
+    return _create_provider(provider_enum, max_retries)
