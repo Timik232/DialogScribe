@@ -2,6 +2,7 @@
 	import AudioUploader from '$lib/components/AudioUploader.svelte';
 	import AsrProviderSelect from '$lib/components/AsrProviderSelect.svelte';
 	import { fetchApi, fetchApiBlob } from '$lib/services/api';
+	import { downloadBlob } from '$lib/services/downloads';
 	import { DIARIZATION_MODES, diarizationHint } from '$lib/services/diarizationModes';
 	import { JobPoller, stageLabel, type JobStatus } from '$lib/services/jobs';
 	import { ensureNotificationPermission, notifyJobFinished, resetJobNotification } from '$lib/services/notifications';
@@ -148,7 +149,8 @@
 				text: r.text,
 				segments: r.segments ?? [],
 				duration: r.duration ?? 0,
-				language: r.language ?? 'ru'
+				language: r.language ?? 'ru',
+				synthetic_whole_file: r.synthetic_whole_file
 			};
 			transcriptionStore.set(result);
 			notifyJobFinished('completed', job.filename ?? undefined);
@@ -289,14 +291,7 @@
 			};
 			const filename = `transcription${extMap[format] || '.txt'}`;
 
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = filename;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(url);
+			downloadBlob(blob, filename);
 		} catch (e: any) {
 			error = e?.message || 'Ошибка экспорта';
 		}

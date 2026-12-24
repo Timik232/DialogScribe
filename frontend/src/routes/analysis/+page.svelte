@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { transcriptionStore } from "$lib/stores/transcription";
 	import { fetchApi, fetchApiBlob } from "$lib/services/api";
+	import { downloadBlob, downloadSummary } from "$lib/services/downloads";
 	import {
 		activeSummaryJob,
 		cancelSummaryJob,
@@ -8,14 +9,22 @@
 		createSummaryJob,
 		rememberActiveSummaryJob,
 		summaryJobLabel,
-		transcriptFingerprint,
 		watchSummaryJob,
 		type SummaryJobMode,
 		type SummaryJobStatus,
 		type SummaryJobWatch,
 	} from "$lib/services/summaryJobs";
+	import {
+		availableSummaryLayouts,
+		formatSummaryInput,
+		resolveSummaryLayout,
+		SUMMARY_LAYOUT_LABELS,
+		summarySourceFingerprint,
+		type SummaryLayout,
+	} from "$lib/services/summaryLayout";
 	import { onDestroy, onMount } from "svelte";
 	import SafeMarkdown from "$lib/components/SafeMarkdown.svelte";
+	import SummaryContent from "$lib/components/SummaryContent.svelte";
 	import MindmapViewer from "$lib/components/MindmapViewer.svelte";
 
 	// ── State ──
@@ -24,12 +33,16 @@
 	let templates: Array<{ slug: string; name: string; emoji: string; is_custom: boolean }> = $state([]);
 	let selectedModel = $state("");
 	let selectedTemplate = $state("general");
+	// Presentation of the transcript sent to the summary job (default: plain text).
+	let selectedSummaryLayout = $state<SummaryLayout>("plain");
 
 	let llmAvailable = $state(true);
 	let llmChecked = $state(false);
 
 	let summaryLoading = $state(false);
 	let summaryMarkdown = $state("");
+	let summaryExportError = $state("");
+	let summaryExporting = $state(false);
 	// Background summary job (survives the proxy timeout and a page reload;
 	// nothing is saved until the user exports/copies the result).
 	let summaryJob = $state<SummaryJobStatus | null>(null);
@@ -75,6 +88,9 @@
 
 	let hasTranscription = $derived(!!$transcriptionStore?.text);
 	let canGenerate = $derived(hasTranscription && llmAvailable && !summaryLoading && !mindmapLoading && !insightsLoading && !allLoading);
+	// Only offered when the transcript actually has real timing or speaker labels.
+	let summaryLayouts = $derived(availableSummaryLayouts($transcriptionStore));
+	let effectiveSummaryLayout = $derived(resolveSummaryLayout($transcriptionStore, selectedSummaryLayout));
 
 	let builtInTemplates = $derived(templates.filter((t) => !t.is_custom));
 	let customTemplates = $derived(templates.filter((t) => t.is_custom));
@@ -133,15 +149,18 @@
 	}
 
 	async function startSummaryJob(mode: SummaryJobMode): Promise<string> {
-		const text = $transcriptionStore!.text;
+		const result = $transcriptionStore!;
+		const layout = resolveSummaryLayout(result, selectedSummaryLayout);
+		const text = formatSummaryInput(result, layout);
 		const job = await createSummaryJob({
 			text,
 			model: selectedModel || undefined,
 			template_key: selectedTemplate || undefined,
 		});
-		// Kept for a reload: the id, the transcript it belongs to and what else
-		// was requested, so the page re-attaches to the right text.
-		rememberActiveSummaryJob(job.id, transcriptFingerprint(text), mode);
+		// Kept for a reload: the id, the transcript it belongs to, what else
+		// was requested and the chosen presentation, so the page re-attaches
+		// to the right text with the right layout.
+		rememberActiveSummaryJob(job.id, summarySourceFingerprint(result, layout), mode, layout);
 		return await followSummaryJob(job.id);
 	}
 
@@ -170,6 +189,7 @@
 		summaryNotice = "";
 		summaryLoading = true;
 		summaryMarkdown = "";
+		summaryExportError = "";
 		summaryJob = null;
 
 		try {
@@ -186,12 +206,15 @@
 	onMount(() => {
 		const active = activeSummaryJob();
 		if (!active) return;
-		const shown = $transcriptionStore ? transcriptFingerprint($transcriptionStore.text) : null;
-		if (!shown || (active.fingerprint && active.fingerprint !== shown)) {
+		const transcript = $transcriptionStore;
+		const layout = resolveSummaryLayout(transcript, active.layout);
+		const shown = transcript ? summarySourceFingerprint(transcript, layout) : null;
+		if (!shown || (active.layout && active.layout !== layout) || (active.fingerprint && active.fingerprint !== shown)) {
 			summaryNotice =
 				"Незавершённый пересказ относится к другой записи. Откройте её на этой странице — результат подхватится.";
 			return;
 		}
+		selectedSummaryLayout = layout;
 		summaryLoading = true;
 		followSummaryJob(active.id)
 			.then(async (md) => {
@@ -229,31 +252,17 @@
 		}
 	}
 
-	async function exportSummary(format: string) {
-		if (!summaryMarkdown) return;
+	async function exportSummary(format: "txt" | "docx" | "pdf") {
+		const markdown = summaryMarkdown;
+		if (!markdown || summaryExporting) return;
+		summaryExportError = "";
+		summaryExporting = true;
 		try {
-			const blob = await fetchApiBlob("POST", "/api/export", {
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({
-					data: {
-						text: summaryMarkdown,
-						segments: [],
-						duration: 0,
-						language: "ru",
-					},
-					format,
-					filename: "summary",
-				}),
-			});
-			const ext = format === "docx" ? ".docx" : format === "pdf" ? ".pdf" : ".txt";
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement("a");
-			a.href = url;
-			a.download = `summary${ext}`;
-			a.click();
-			URL.revokeObjectURL(url);
-		} catch (e: any) {
-			errorMsg = e?.message ?? "Ошибка экспорта";
+			await downloadSummary(markdown, format, "summary");
+		} catch {
+			if (summaryMarkdown === markdown) summaryExportError = "Не удалось скачать саммари. Попробуйте ещё раз.";
+		} finally {
+			summaryExporting = false;
 		}
 	}
 
@@ -324,6 +333,7 @@
 		insightsLoading = true;
 
 		// Summary (background job — a 6 h recording takes 20+ minutes)
+		summaryExportError = "";
 		let cancelled = false;
 		try {
 			summaryMarkdown = await startSummaryJob("all");
@@ -418,12 +428,7 @@
 				}),
 			});
 			const ext = format === "docx" ? ".docx" : ".txt";
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement("a");
-			a.href = url;
-			a.download = `insights${ext}`;
-			a.click();
-			URL.revokeObjectURL(url);
+			downloadBlob(blob, `insights${ext}`);
 		} catch (e: any) {
 			errorMsg = e?.message ?? "Ошибка экспорта";
 		}
@@ -537,6 +542,22 @@
 						{/if}
 					</select>
 				</div>
+				{#if summaryLayouts.length > 1}
+					<div class="setting-group">
+						<label for="summary-layout-select">Формат текста для саммари</label>
+						<select
+							id="summary-layout-select"
+							class="input"
+							value={effectiveSummaryLayout}
+							disabled={summaryLoading || allLoading}
+							onchange={(e) => (selectedSummaryLayout = e.currentTarget.value as SummaryLayout)}
+						>
+							{#each summaryLayouts as layout}
+								<option value={layout}>{SUMMARY_LAYOUT_LABELS[layout]}</option>
+							{/each}
+						</select>
+					</div>
+				{/if}
 			</div>
 
 			<div class="card transcription-preview">
@@ -602,12 +623,15 @@
 				<div class="result-header">
 					<h3>Саммари</h3>
 					<div class="export-buttons">
-						<button class="btn btn-secondary btn-sm" onclick={() => exportSummary("txt")}>TXT</button>
-						<button class="btn btn-secondary btn-sm" onclick={() => exportSummary("docx")}>DOCX</button>
-						<button class="btn btn-secondary btn-sm" onclick={() => exportSummary("pdf")}>PDF</button>
+						<button class="btn btn-secondary btn-sm" disabled={summaryExporting} onclick={() => exportSummary("txt")}>TXT</button>
+						<button class="btn btn-secondary btn-sm" disabled={summaryExporting} onclick={() => exportSummary("docx")}>DOCX</button>
+						<button class="btn btn-secondary btn-sm" disabled={summaryExporting} onclick={() => exportSummary("pdf")}>PDF</button>
 					</div>
 				</div>
-				<SafeMarkdown class="summary-content" markdown={summaryMarkdown} />
+				{#if summaryExportError}
+					<div class="error-banner" role="alert">{summaryExportError}</div>
+				{/if}
+				<SummaryContent markdown={summaryMarkdown} />
 			</div>
 		{/if}
 

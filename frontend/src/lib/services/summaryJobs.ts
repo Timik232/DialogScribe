@@ -9,6 +9,7 @@
  */
 import { fetchApi } from "$lib/services/api";
 import { JobPoller, isTerminal } from "$lib/services/jobs";
+import type { SummaryLayout } from "$lib/services/summaryLayout";
 
 export interface SummaryJobStatus {
 	id: string;
@@ -73,16 +74,6 @@ export function summaryJobFailure(job: SummaryJobStatus): string {
 	return job.error?.message ?? "Пересказ завершился с ошибкой";
 }
 
-/** Which transcript a job belongs to: length + FNV-1a hash of the text. */
-export function transcriptFingerprint(text: string): string {
-	let h = 0x811c9dc5;
-	for (let i = 0; i < text.length; i++) {
-		h ^= text.charCodeAt(i);
-		h = Math.imul(h, 0x01000193) >>> 0;
-	}
-	return `${text.length}:${h.toString(16)}`;
-}
-
 /** What the page asked for when it started the job ("all" = summary, then mindmap and insights). */
 export type SummaryJobMode = "summary" | "all";
 
@@ -91,6 +82,8 @@ export interface ActiveSummaryJob {
 	/** Fingerprint of the transcript the job was started for (null for records written before fingerprints). */
 	fingerprint: string | null;
 	mode: SummaryJobMode;
+	/** Presentation chosen for the summary input (absent on records written before layouts). */
+	layout?: SummaryLayout;
 	createdAt: number;
 }
 
@@ -109,6 +102,10 @@ function parseActive(): ActiveSummaryJob | null {
 			id: parsed.id,
 			fingerprint: typeof parsed.fingerprint === "string" ? parsed.fingerprint : null,
 			mode: parsed.mode === "all" ? "all" : "summary",
+			layout:
+				parsed.layout === "plain" || parsed.layout === "timestamps" || parsed.layout === "diarization"
+					? parsed.layout
+					: undefined,
 			createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : Date.now(),
 		};
 	} catch {
@@ -122,9 +119,11 @@ export function rememberActiveSummaryJob(
 	jobId: string,
 	fingerprint: string,
 	mode: SummaryJobMode = "summary",
+	layout?: SummaryLayout,
 ): void {
 	try {
 		const record: ActiveSummaryJob = { id: jobId, fingerprint, mode, createdAt: Date.now() };
+		if (layout) record.layout = layout;
 		localStorage.setItem(ACTIVE_KEY, JSON.stringify(record));
 	} catch {
 		// Storage unavailable (private mode): the job still runs, only re-attaching after a reload is lost.

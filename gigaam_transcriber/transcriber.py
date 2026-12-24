@@ -585,7 +585,8 @@ class GigaAMTranscriber:
                 return [TranscriptionSegment(text=text, start=0.0, end=duration)]
 
             segments: List[TranscriptionSegment]
-            if diarization == "none":
+            synthetic_whole_file = diarization == "none"
+            if synthetic_whole_file:
                 segments = whole_file_segments()
             else:
                 speaker_segments = self._get_speaker_segments(
@@ -613,6 +614,7 @@ class GigaAMTranscriber:
                         working_audio.name,
                     )
                     segments = whole_file_segments()
+                    synthetic_whole_file = True
 
             full_text = " ".join(seg.text for seg in segments)
             return TranscriptionResult(
@@ -622,7 +624,7 @@ class GigaAMTranscriber:
                 language=language,
                 model_name=self.asr_model,
                 processing_time=0,
-                metadata={"source": str(audio_path)},
+                metadata={"source": str(audio_path), "synthetic_whole_file": synthetic_whole_file},
             )
         finally:
             if temp_audio and temp_audio != audio_path and temp_audio.exists():

@@ -1,10 +1,12 @@
 import os
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from gigaam_transcriber.exporters import export_pdf_summary
 from gigaam_transcriber.models import User
 
 
@@ -121,6 +123,63 @@ class TestPdfExport:
 
         assert resp.status_code == 200
         assert "pdf" in resp.headers["content-type"]
+
+
+class TestSummaryExport:
+    MARKDOWN = "## Итоги встречи\n\nКоманда согласовала сроки.\n\n- Подготовить черновик."
+
+    @pytest.mark.parametrize("fmt", ["txt", "docx"])
+    def test_summary_export_uses_summary_text(self, client, fmt):
+        response = client.post(
+            "/api/export",
+            json={
+                "data": {"text": self.MARKDOWN, "segments": []},
+                "kind": "summary",
+                "format": fmt,
+                "filename": "summary",
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.headers["content-disposition"] == f'attachment; filename="summary.{fmt}"'
+        if fmt == "txt":
+            assert response.text == self.MARKDOWN
+        else:
+            from docx import Document
+
+            document = Document(BytesIO(response.content))
+            assert [(p.style.name, p.text) for p in document.paragraphs] == [
+                ("Heading 1", "Саммари"),
+                ("Heading 2", "Итоги встречи"),
+                ("Normal", "Команда согласовала сроки."),
+                ("List Bullet", "Подготовить черновик."),
+            ]
+
+    def test_summary_pdf_uses_markdown_renderer(self, client):
+        with patch("routers.exports.export_pdf_summary", wraps=export_pdf_summary) as render:
+            response = client.post(
+                "/api/export",
+                json={
+                    "data": {"text": self.MARKDOWN},
+                    "kind": "summary",
+                    "format": "pdf",
+                    "filename": "summary",
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.headers["content-disposition"] == 'attachment; filename="summary.pdf"'
+        assert response.content.startswith(b"%PDF-")
+        render.assert_called_once()
+        assert render.call_args.args[:2] == (self.MARKDOWN, "Саммари")
+
+    def test_summary_rejects_subtitle_format(self, client):
+        response = client.post(
+            "/api/export",
+            json={"data": {"text": self.MARKDOWN}, "kind": "summary", "format": "srt", "filename": "summary"},
+        )
+
+        assert response.status_code == 400
 
 
 class TestExportEdgeCases:

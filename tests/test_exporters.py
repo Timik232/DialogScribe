@@ -126,6 +126,53 @@ class TestExportDocxTranscription:
 
 
 class TestExportDocxSummary:
+    def test_markdown_table_becomes_word_table(self, temp_dir):
+        from docx import Document
+
+        text = "| Задача | Срок |\n|---|---|\n| **Проверить** | Пятница |"
+        path = export_docx_summary(text, "Саммари", str(temp_dir / "table.docx"))
+
+        document = Document(path)
+        assert len(document.tables) == 1
+        assert [[cell.text for cell in row.cells] for row in document.tables[0].rows] == [
+            ["Задача", "Срок"],
+            ["Проверить", "Пятница"],
+        ]
+        assert document.tables[0].cell(1, 0).paragraphs[0].runs[0].bold
+        assert [p.text for p in document.paragraphs] == ["Саммари"]
+
+    def test_heading_inside_code_remains_literal(self, temp_dir):
+        from docx import Document
+
+        text = "## **Итоги**\n\n```text\n# не заголовок\n- не список\n```"
+        path = export_docx_summary(text, "Саммари", str(temp_dir / "code.docx"))
+
+        _, heading, code = Document(path).paragraphs
+        assert heading.text == "Итоги"
+        assert heading.style.name == "Heading 2"
+        assert heading.runs[0].bold
+        assert code.text == "# не заголовок\n- не список"
+        assert code.style.name == "No Spacing"
+
+    def test_nested_list_preserves_hierarchy(self, temp_dir):
+        from docx import Document
+
+        text = "- Подготовить\n  - Проверить *цифры*"
+        path = export_docx_summary(text, "Саммари", str(temp_dir / "nested.docx"))
+
+        _, parent, child = Document(path).paragraphs
+        assert (parent.style.name, parent.text) == ("List Bullet", "Подготовить")
+        assert (child.style.name, child.text) == ("List Bullet 2", "Проверить цифры")
+        assert child.runs[-1].italic
+
+    def test_line_break_is_not_duplicated(self, temp_dir):
+        from docx import Document
+
+        text = "Первая строка\nВторая строка"
+        path = export_docx_summary(text, "Саммари", str(temp_dir / "break.docx"))
+
+        assert [p.text for p in Document(path).paragraphs] == ["Саммари", text]
+
     def test_basic_markdown(self, temp_dir):
         md = "# Title\n\n## Section\n\nSome text.\n\n- item 1\n- item 2\n"
         out = temp_dir / "summary.docx"
@@ -233,6 +280,8 @@ class TestExportPdfSummary:
 
 **bold** and [safe](https://example.com/path)
 
+![remote image](https://example.com/image.png)
+
 | A | B |
 |---|---|
 | 1 | 2 |
@@ -245,6 +294,7 @@ class TestExportPdfSummary:
         assert "<ul>" in source and "<li>first</li>" in source
         assert "<strong>bold</strong>" in source
         assert 'href="https://example.com/path"' in source
+        assert "https://example.com/image.png" not in source
         assert "<table>" in source and "<th>A</th>" in source
 
 

@@ -95,6 +95,7 @@ class TestSegmentsModeKeepsPhraseBoundaries:
             (2.3, 4.0, None, "Вторая фраза"),
         ]
         assert result.text == "Первая фраза Вторая фраза"
+        assert result.metadata["synthetic_whole_file"] is False
         assert not [w for w in caught if "HF_TOKEN" in str(w.message)]
 
     def test_phrases_are_not_glued_even_with_a_sub_second_gap(self, rig, audio_file):
@@ -159,6 +160,7 @@ class TestSegmentsModeFallsBackToWholeFile:
         assert [(s.start, s.end, s.speaker, s.text) for s in result.segments] == [
             (0.0, 10.0, None, "Сплошной текст"),
         ]
+        assert result.metadata["synthetic_whole_file"] is True
         assert "без таймкодов фраз" in caplog.text
 
     def test_asr_empty_for_every_phrase_transcribes_the_whole_file(self, rig, audio_file, caplog):

@@ -2,7 +2,6 @@
 
 import html
 import logging
-import re
 from typing import Optional
 
 import nh3
@@ -25,11 +24,11 @@ _ALLOWED_URL_SCHEMES = {"http", "https", "mailto"}
 _REMOVE_WITH_CONTENT_TAGS = {"script", "style", "iframe", "object", "embed", "form", "svg"}
 
 
-def _sanitize_html_fragment(value: str) -> str:
+def _sanitize_html_fragment(value: str, *, allow_images: bool = True) -> str:
     """Sanitize generated HTML before it enters an export renderer."""
     return nh3.clean(
         value,
-        tags=_ALLOWED_HTML_TAGS,
+        tags=_ALLOWED_HTML_TAGS if allow_images else _ALLOWED_HTML_TAGS - {"img"},
         attributes=_ALLOWED_HTML_ATTRIBUTES,
         url_schemes=_ALLOWED_URL_SCHEMES,
         url_relative="deny",
@@ -122,49 +121,6 @@ def _transcription_to_pdf_html(result: TranscriptionResult) -> str:
 </body></html>"""
 
 
-def _md_to_docx_runs(paragraph, text: str):
-    """Parse inline markdown (bold **text**) and add runs to paragraph."""
-    pattern = r"(\*\*(.+?)\*\*)"
-    parts = re.split(pattern, text)
-    for i, part in enumerate(parts):
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**"):
-            continue
-        if i > 0 and parts[i - 1].startswith("**") and parts[i - 1].endswith("**"):
-            run = paragraph.add_run(part)
-            run.bold = True
-        else:
-            paragraph.add_run(part)
-
-
-def _parse_md_to_docx(doc, md_text: str, title: str = "Summary"):
-    """Parse markdown text and add to python-docx Document."""
-    from docx.shared import Pt
-
-    doc.add_heading(title, level=1)
-
-    lines = md_text.split("\n")
-    for line in lines:
-        if line.startswith("### "):
-            doc.add_heading(line[4:].strip(), level=3)
-        elif line.startswith("## "):
-            doc.add_heading(line[3:].strip(), level=2)
-        elif line.startswith("# "):
-            doc.add_heading(line[2:].strip(), level=1)
-        elif line.startswith("- ") or line.startswith("* "):
-            para = doc.add_paragraph(style="List Bullet")
-            _md_to_docx_runs(para, line[2:].strip())
-        elif re.match(r"^\d+\.\s", line):
-            para = doc.add_paragraph(style="List Number")
-            _md_to_docx_runs(para, re.sub(r"^\d+\.\s", "", line))
-        elif line.strip() == "":
-            pass
-        else:
-            para = doc.add_paragraph()
-            _md_to_docx_runs(para, line)
-
-
 def export_docx_transcription(result: TranscriptionResult, output_path: str) -> str:
     """Export transcription to DOCX format.
 
@@ -245,10 +201,19 @@ def export_docx_summary(summary_md: str, title: str, output_path: str) -> str:
     Returns:
         Path to the created file
     """
+    import markdown as md_lib
     from docx import Document
 
+    from gigaam_transcriber.summary_docx import write_summary_blocks
+
     doc = Document()
-    _parse_md_to_docx(doc, summary_md, title)
+    doc.add_heading(title, level=1)
+    markup = md_lib.markdown(
+        summary_md,
+        extensions=["tables", "fenced_code", "sane_lists", "nl2br"],
+        tab_length=2,
+    )
+    write_summary_blocks(doc, _sanitize_html_fragment(markup, allow_images=False))
     doc.save(output_path)
     return output_path
 
@@ -291,11 +256,17 @@ def export_pdf_summary(summary_md: str, title: str, output_path: str) -> str:
         md_lib.markdown(
             summary_md,
             extensions=["tables", "fenced_code", "nl2br"],
-        )
+        ),
+        # A summary can contain arbitrary URLs; rendering must not fetch images.
+        allow_images=False,
     )
 
     full_html = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><style>{_PDF_CSS}</style></head>
+<html><head><meta charset="utf-8"><style>
+{_PDF_CSS}
+body {{ overflow-wrap: anywhere; }}
+pre {{ white-space: pre-wrap; }}
+</style></head>
 <body>
 <h1>{html.escape(title)}</h1>
 {body_html}
