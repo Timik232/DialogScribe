@@ -1,8 +1,9 @@
 <script lang="ts">
 	import AudioUploader from '$lib/components/AudioUploader.svelte';
-	import SafeMarkdown from '$lib/components/SafeMarkdown.svelte';
+	import SummaryContent from '$lib/components/SummaryContent.svelte';
 	import MindmapViewer from '$lib/components/MindmapViewer.svelte';
 	import { fetchApi, fetchApiBlob } from '$lib/services/api';
+	import { downloadBlob, downloadSummary } from '$lib/services/downloads';
 	import { DIARIZATION_MODES, diarizationHint } from '$lib/services/diarizationModes';
 	import { authStore } from '$lib/stores/auth';
 
@@ -95,6 +96,8 @@
 
 	let loading = $state(false);
 	let error = $state('');
+	let summaryExportError = $state('');
+	let summaryExporting = $state(false);
 	let disconnected = $state(false);
 	let cancelled = $state(false);
 
@@ -215,6 +218,7 @@
 
 		loading = true;
 		error = '';
+		summaryExportError = '';
 		disconnected = false;
 		cancelled = false;
 		result = null;
@@ -370,29 +374,24 @@
 			};
 			const fullName = `${filename}${extMap[format] || '.txt'}`;
 
-			const url = URL.createObjectURL(blob);
-			const a = document.createElement('a');
-			a.href = url;
-			a.download = fullName;
-			document.body.appendChild(a);
-			a.click();
-			document.body.removeChild(a);
-			URL.revokeObjectURL(url);
+			downloadBlob(blob, fullName);
 		} catch (e: any) {
 			error = e?.message || 'Ошибка экспорта';
 		}
 	}
 
-	async function downloadText(content: string, filename: string): Promise<void> {
-		const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-		const url = URL.createObjectURL(blob);
-		const a = document.createElement('a');
-		a.href = url;
-		a.download = filename;
-		document.body.appendChild(a);
-		a.click();
-		document.body.removeChild(a);
-		URL.revokeObjectURL(url);
+	async function exportSummary(format: 'txt' | 'docx' | 'pdf'): Promise<void> {
+		const current = result;
+		if (!current?.summary || summaryExporting) return;
+		summaryExportError = '';
+		summaryExporting = true;
+		try {
+			await downloadSummary(current.summary, format, 'autoflow-summary');
+		} catch {
+			if (result === current) summaryExportError = 'Не удалось скачать саммари. Попробуйте ещё раз.';
+		} finally {
+			summaryExporting = false;
+		}
 	}
 </script>
 
@@ -652,7 +651,7 @@
 
 			{#if activeSection === 'summary' && result.summary}
 				<div class="section-content">
-					<SafeMarkdown class="summary-content" markdown={result.summary} />
+					<SummaryContent markdown={result.summary} />
 				</div>
 			{/if}
 
@@ -732,18 +731,21 @@
 				<div class="export-group">
 					<span class="export-label">Саммари</span>
 					<div class="export-buttons">
-						<button class="btn btn-secondary" onclick={() => downloadText(result!.summary!, 'autoflow-summary.txt')}>TXT</button>
-						<button class="btn btn-secondary" onclick={() => downloadExport('docx', { text: result!.summary }, 'autoflow-summary')}>DOCX</button>
-						<button class="btn btn-secondary" onclick={() => downloadExport('pdf', { text: result!.summary }, 'autoflow-summary')}>PDF</button>
+						<button class="btn btn-secondary" disabled={summaryExporting} onclick={() => exportSummary('txt')}>TXT</button>
+						<button class="btn btn-secondary" disabled={summaryExporting} onclick={() => exportSummary('docx')}>DOCX</button>
+						<button class="btn btn-secondary" disabled={summaryExporting} onclick={() => exportSummary('pdf')}>PDF</button>
 					</div>
 				</div>
+				{#if summaryExportError}
+					<div class="error-banner" role="alert">{summaryExportError}</div>
+				{/if}
 			{/if}
 
 			{#if result.mindmap_md}
 				<div class="export-group">
 					<span class="export-label">Майндмэп</span>
 					<div class="export-buttons">
-						<button class="btn btn-secondary" onclick={() => downloadText(result!.mindmap_md!, 'autoflow-mindmap.md')}>Markdown</button>
+						<button class="btn btn-secondary" onclick={() => downloadBlob(new Blob([result!.mindmap_md!], { type: 'text/plain;charset=utf-8' }), 'autoflow-mindmap.md')}>Markdown</button>
 					</div>
 				</div>
 			{/if}

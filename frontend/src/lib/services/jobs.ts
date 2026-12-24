@@ -23,6 +23,7 @@ export interface JobStatus {
 		segments: JobSegment[];
 		duration: number;
 		language: string;
+		synthetic_whole_file?: boolean;
 	} | null;
 }
 

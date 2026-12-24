@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -11,7 +11,13 @@ from pydantic import BaseModel
 
 from gigaam_transcriber.auth import get_current_user
 from gigaam_transcriber.data_models import TranscriptionResult, TranscriptionSegment
-from gigaam_transcriber.exporters import export_docx_transcription, export_pdf_transcription, export_docx_insights
+from gigaam_transcriber.exporters import (
+    export_docx_insights,
+    export_docx_summary,
+    export_docx_transcription,
+    export_pdf_summary,
+    export_pdf_transcription,
+)
 from gigaam_transcriber.models import User
 
 from routers._helpers import logger
@@ -19,6 +25,7 @@ from routers._helpers import logger
 router = APIRouter(prefix="/api", tags=["exports"])
 
 SUPPORTED_FORMATS = ["json", "srt", "vtt", "txt", "docx", "pdf"]
+SUMMARY_FORMATS = ["txt", "docx", "pdf"]
 
 CONTENT_TYPES: Dict[str, str] = {
     "json": "application/json",
@@ -37,6 +44,7 @@ class ExportRequest(BaseModel):
     format: str
     filename: str
     speaker_names: Dict[str, str] | None = None
+    kind: Literal["transcription", "summary"] = "transcription"
 
 
 class ExportInsightsRequest(BaseModel):
@@ -119,17 +127,27 @@ async def export_transcription(
     _user: User = Depends(get_current_user),
 ) -> FileResponse:
     fmt = body.format.lower()
-    if fmt not in SUPPORTED_FORMATS:
+    is_summary = body.kind == "summary"
+    formats = SUMMARY_FORMATS if is_summary else SUPPORTED_FORMATS
+    if fmt not in formats:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported format '{fmt}'. Supported: {', '.join(SUPPORTED_FORMATS)}",
+            detail=f"Unsupported format '{fmt}'. Supported: {', '.join(formats)}",
         )
 
-    try:
-        result = _result_from_dict(body.data, body.speaker_names)
-    except Exception:
-        logger.exception("Invalid transcription payload for export")
-        raise HTTPException(status_code=422, detail="Invalid transcription payload") from None
+    markdown: str | None = None
+    result: TranscriptionResult | None = None
+    if is_summary:
+        text = body.data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HTTPException(status_code=422, detail="Summary text is required")
+        markdown = text
+    else:
+        try:
+            result = _result_from_dict(body.data, body.speaker_names)
+        except Exception:
+            logger.exception("Invalid transcription payload for export")
+            raise HTTPException(status_code=422, detail="Invalid transcription payload") from None
 
     ext_map = {"json": ".json", "srt": ".srt", "vtt": ".vtt", "txt": ".txt", "docx": ".docx", "pdf": ".pdf"}
     ext = ext_map[fmt]
@@ -139,14 +157,21 @@ async def export_transcription(
         fd, tmp = tempfile.mkstemp(suffix=ext)
         os.close(fd)
 
-        if fmt in ("docx", "pdf"):
+        if markdown is not None:
+            if fmt == "docx":
+                await asyncio.to_thread(export_docx_summary, markdown, "Саммари", tmp)
+            elif fmt == "pdf":
+                await asyncio.to_thread(export_pdf_summary, markdown, "Саммари", tmp)
+            else:
+                Path(tmp).write_text(markdown, encoding="utf-8")
+        elif result is not None:
             if fmt == "docx":
                 await asyncio.to_thread(export_docx_transcription, result, tmp)
-            else:
+            elif fmt == "pdf":
                 await asyncio.to_thread(export_pdf_transcription, result, tmp)
-        else:
-            content = result.to_json() if fmt == "json" else result.to_txt() if fmt == "txt" else result.to_srt() if fmt == "srt" else result.to_vtt()
-            Path(tmp).write_text(content, encoding="utf-8")
+            else:
+                content = result.to_json() if fmt == "json" else result.to_txt() if fmt == "txt" else result.to_srt() if fmt == "srt" else result.to_vtt()
+                Path(tmp).write_text(content, encoding="utf-8")
 
         if not Path(tmp).exists():
             raise OSError("exporter produced no output file")

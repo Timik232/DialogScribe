@@ -35,7 +35,7 @@ def _mock_transcriber(text="job result text", duration=3.0):
     t = MagicMock()
     seg = SimpleNamespace(text=text, start=0.0, end=duration, speaker=None, confidence=None)
     t.transcribe.return_value = SimpleNamespace(
-        segments=[seg], duration=duration, text=text, language="ru"
+        segments=[seg], duration=duration, text=text, language="ru", metadata={}
     )
     return t
 
@@ -98,6 +98,7 @@ class TestJobsApi:
         final = _wait_terminal(c, job["id"])
         assert final["status"] == "completed", final
         assert final["result"]["text"] == "job result text"
+        assert final["result"]["synthetic_whole_file"] is True
         assert final["saved_transcription_id"]
 
         # auto-saved into history
@@ -208,12 +209,27 @@ class TestJobsApi:
             # одновременных не укладываются в таймаут _wait_terminal
             final = _wait_terminal(c, resp.json()["id"])
             assert final["status"] == "completed", final
+            assert final["result"]["synthetic_whole_file"] is False
             job_modes = [call.kwargs["diarization"] for call in mock_t.transcribe.call_args_list]
             assert job_modes == [expected], (frontend_mode, job_modes)
             modes.append(job_modes[0])
             mock_t.transcribe.reset_mock()
 
         assert modes == [expected for _, expected in cases]
+
+    def test_phrase_mode_fallback_reports_whole_file_result(self, client):
+        c, mock_transcriber, _ = client
+        mock_transcriber.transcribe.return_value.metadata["synthetic_whole_file"] = True
+        response = c.post(
+            "/api/jobs",
+            files=[_audio_file()],
+            data={"diarization_mode": "segments"},
+        )
+
+        assert response.status_code == 202
+        final = _wait_terminal(c, response.json()["id"])
+        assert final["status"] == "completed"
+        assert final["result"]["synthetic_whole_file"] is True
 
     def test_foreign_job_404(self, client):
         c, _, _ = client

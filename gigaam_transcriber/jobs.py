@@ -231,6 +231,7 @@ async def _run_job(
             return
 
         params = job.params or {}
+        diarization = params.get("diarization", "none")
         loop = asyncio.get_running_loop()
 
         def chunk_progress(done: int, total: int, label: str) -> None:
@@ -245,7 +246,7 @@ async def _run_job(
             result = await asyncio.to_thread(
                 transcriber.transcribe,
                 input_path=job.input_path,
-                diarization=params.get("diarization", "none"),
+                diarization=diarization,
                 language=params.get("language") or "ru",
                 denoise=params.get("denoise", "none"),
                 provider_preference=params.get("provider_preference"),
@@ -283,6 +284,7 @@ async def _run_job(
             "duration": result.duration,
             "text": result.text,
             "language": result.language,
+            "synthetic_whole_file": result.metadata.get("synthetic_whole_file", diarization == "none"),
         }
 
         await update_job(job_id, stage="saving", progress=0.97)
