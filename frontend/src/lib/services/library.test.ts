@@ -8,10 +8,15 @@ test('calendar bounds use local midnight and the following local day across DST'
 	try {
 		assert.equal(localDayInstant('2026-03-08'), '2026-03-08T05:00:00.000Z');
 		assert.equal(localDayInstant('2026-03-08', true), '2026-03-09T04:00:00.000Z');
+		assert.ok(localDayInstant('0099-12-31').startsWith('0099-12-31'));
 	} finally {
 		if (previous === undefined) delete process.env.TZ;
 		else process.env.TZ = previous;
 	}
+});
+
+test('filter selection cannot exceed the API limit', () => {
+	assert.throws(() => listParams({ q: '', tags: Array.from({ length: 21 }, (_, i) => String(i)), from: '', to: '' }, 50, 0));
 });
 
 test('list serializes every selected tag and date boundaries', () => {

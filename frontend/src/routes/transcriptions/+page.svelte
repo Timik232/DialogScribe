@@ -7,7 +7,7 @@
 	import TranscriptEditor, { type EditorDetail } from '$lib/components/TranscriptEditor.svelte';
 	import LibraryChat from '$lib/components/LibraryChat.svelte';
 	import LibraryTags from '$lib/components/LibraryTags.svelte';
-	import { listParams, type LibraryFilters, type ChatSource } from '$lib/services/library';
+	import { listParams, MAX_LIBRARY_TAGS, type LibraryFilters, type ChatSource } from '$lib/services/library';
 	import { tick } from 'svelte';
 
 	interface TranscriptionDetail extends EditorDetail {
@@ -463,7 +463,7 @@
 			<label>С даты <input class="input" type="date" bind:value={dateFrom} onchange={changeFilters} /></label>
 			<label>По дату <input class="input" type="date" bind:value={dateTo} onchange={changeFilters} /></label>
 			<label>Тег
-				<select class="input" value="" onchange={(event) => { const tag = event.currentTarget.value; event.currentTarget.value = ''; if (tag && !selectedTags.includes(tag)) { selectedTags = [...selectedTags, tag]; changeFilters(); } }}>
+				<select class="input" value="" disabled={selectedTags.length >= MAX_LIBRARY_TAGS} onchange={(event) => { const tag = event.currentTarget.value; event.currentTarget.value = ''; if (tag && selectedTags.length < MAX_LIBRARY_TAGS && !selectedTags.includes(tag)) { selectedTags = [...selectedTags, tag]; changeFilters(); } }}>
 					<option value="">Выберите тег</option>
 					{#each availableTags.filter((tag) => !selectedTags.includes(tag)) as tag}<option value={tag}>{tag}</option>{/each}
 				</select>
@@ -473,7 +473,7 @@
 		{#if selectedTags.length}
 			<div class="filter-chips" aria-label="Выбранные теги">
 				{#each selectedTags as tag}<button class="filter-chip" onclick={() => { selectedTags = selectedTags.filter((item) => item !== tag); changeFilters(); }} aria-label="Убрать тег {tag}">{tag} ×</button>{/each}
-				<span class="filter-hint">Все выбранные теги</span>
+				<span class="filter-hint">{selectedTags.length >= MAX_LIBRARY_TAGS ? 'Выбрано 20 тегов. Уберите один, чтобы выбрать другой.' : 'Все выбранные теги'}</span>
 			</div>
 		{/if}
 		{#if invalidDates}<p class="filter-error" role="alert">Начальная дата позже конечной.</p>{/if}
