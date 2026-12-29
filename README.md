@@ -179,7 +179,6 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `GET/PUT /api/settings/asr-provider` | Настройка ASR-провайдера пользователя (litellm; легаси-значения резолвятся в litellm) |
 | `GET /api/models` | Список доступных LLM-моделей |
 | `/api/saved-transcriptions` | CRUD сохранённых транскрипций + share-ссылки (`/api/share/{share_id}` — публичный доступ без auth) |
-| `POST /api/meeting-prep` | Подготовка к встрече (LLM) |
 | Auth routes | Регистрация, логин, refresh/logout, восстановление пароля (rate-limited) |
 | Admin routes | Управление пользователями, лимитами |
 | Export routes | Экспорт в TXT, JSON, SRT, VTT, DOCX, PDF |

@@ -157,8 +157,6 @@ class TranscriptVersion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
-# NOTE: the meeting_prep_plans table (migration 007) has no ORM mapping —
-# meeting-prep results are computed per request and never persisted.
 
 class TranscriptionCheckpoint(Base):
     """Private plan (-1) and acknowledged ASR pieces (0..n-1)."""

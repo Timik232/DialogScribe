@@ -209,7 +209,6 @@ from routers import (  # noqa: E402
     exports,
     jobs,
     live_hints,
-    meeting_prep,
     saved_transcriptions,
     settings,
     templates,
@@ -229,7 +228,6 @@ app.include_router(usage.router)
 app.include_router(admin.router)
 app.include_router(saved_transcriptions.router)
 app.include_router(live_hints.router)
-app.include_router(meeting_prep.router)
 app.include_router(settings.router)
 
 
@@ -261,6 +259,8 @@ async def spa_fallback(path: str):
     The resolved path must stay inside the frontend build directory; any
     request that resolves outside it (traversal, absolute paths) is a 404.
     """
+    if path.rstrip("/") in {"meeting-prep", "api/meeting-prep"}:
+        raise HTTPException(status_code=404, detail="Not Found")
     build_dir = _BUILD_DIR.resolve()
     try:
         resolved = (build_dir / path).resolve()

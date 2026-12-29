@@ -1,7 +1,7 @@
 """Task 14 tests: event-loop offload of blocking LLM analysis stages.
 
 Heartbeat tests run the real compute stages (summary / chat / insights /
-mindmap / meeting-prep) on an event loop with an intentionally slow (2s)
+mindmap) on an event loop with an intentionally slow (2s)
 blocking LLM and assert loop latency stays far below the block duration.
 The saturation test proves asyncio.to_thread queues work beyond the default
 executor's worker limit without stalling the loop.
@@ -18,7 +18,6 @@ import pytest
 
 from gigaam_transcriber import chat as chat_module
 from gigaam_transcriber.insights import extract_action_items
-from gigaam_transcriber.meeting_prep.service import generate_meeting_prep
 from gigaam_transcriber.mindmap import generate_mindmap_markdown
 from gigaam_transcriber.summarizer import generate_summary
 
@@ -165,19 +164,6 @@ class TestHeartbeatUnderSlowLLM:
         )
         assert isinstance(result, str) and result
         assert llm.call_count == 1
-        _assert_heartbeat_held(samples, elapsed)
-
-    @pytest.mark.asyncio
-    async def test_meeting_prep_heartbeat(self):
-        llm = RecordingSlowLLM()
-        result, samples, elapsed = await _run_with_heartbeat(
-            lambda: generate_meeting_prep("Компания ООО Ромашка.", "Каталог: CRM.", llm)
-        )
-        assert result == (llm.answer, "gpt-4.1")
-        assert llm.call_count == 1
-        # Single-shot strategy must include BOTH data sources in the prompt.
-        assert "Ромашка" in llm.calls[0]["user"]
-        assert "CRM" in llm.calls[0]["user"]
         _assert_heartbeat_held(samples, elapsed)
 
     @pytest.mark.asyncio
