@@ -527,13 +527,16 @@ def job_env_dir(client):
     return jobs_module.JOB_STORE_DIR
 
 
-def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch):
+@pytest.mark.parametrize("failure", ["asr", "storage"])
+def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch, failure):
     """Keep the database and input across two independent API lifespans."""
     from pathlib import Path
     from unittest.mock import AsyncMock, Mock
 
     from sqlalchemy import select
+    from sqlalchemy.exc import OperationalError
 
+    from gigaam_transcriber.checkpoints import JobCheckpoint
     from gigaam_transcriber.data_models import SpeakerSegment
     from gigaam_transcriber.database import async_session_factory
     from gigaam_transcriber.exceptions import ASRError
@@ -544,7 +547,16 @@ def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch):
     app, worker = job_app
     wav = (Path(__file__).parent / "fixtures" / "vad_speech_4s.wav").read_bytes()
     turns = Mock(return_value=[SpeakerSegment(0, 2, "A"), SpeakerSegment(2, 4, "B")])
-    post = AsyncMock(side_effect=["первая", ASRError("offline"), "вторая"])
+    post = AsyncMock(side_effect=["первая", ASRError("offline") if failure == "asr" else "вторая", "вторая"])
+    if failure == "storage":
+        store = JobCheckpoint._store
+
+        async def fail_once(self, part, payload):
+            if part == 1 and post.await_count == 2:
+                raise OperationalError("private query", {}, OSError("offline"))
+            await store(self, part, payload)
+
+        monkeypatch.setattr(JobCheckpoint, "_store", fail_once)
     monkeypatch.setattr(GigaAMTranscriber, "_get_speaker_segments", turns)
     monkeypatch.setattr(LiteLLMASRClient, "_post_transcription", post)
 
@@ -554,6 +566,7 @@ def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch):
         assert response.status_code == 202
         job_id = response.json()["id"]
         failed = _wait_terminal(c, job_id)
+        assert "private query" not in failed["error"]
         assert failed["retryable"] and failed["parts_done"] == 1
         assert failed["parts_total"] == 2 and failed["result"] is None
 

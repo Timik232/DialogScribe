@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.database import async_session_factory
@@ -378,6 +379,14 @@ async def _run_job(
             job = await get_job(job_id, user_id)
             if job is not None and job.status != "cancelled":
                 raise
+        except SQLAlchemyError as exc:
+            # SQL errors may contain the transcript in the bound parameters.
+            logger.error("Storage failure for job %s: %s", job_id, type(exc).__name__)
+            transient = isinstance(exc, OperationalError) or getattr(exc, "connection_invalidated", False)
+            await update_job(
+                job_id, status="failed", stage=_ASR_ERROR_STAGE if transient else "error",
+                error="Не удалось сохранить данные обработки.", finished_at=datetime.utcnow(),
+            )
         except Exception as exc:
             logger.exception("Job %s failed", job_id)
             await update_job(
