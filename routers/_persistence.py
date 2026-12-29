@@ -74,6 +74,7 @@ async def insert_transcript(
         db.add(TranscriptVersion(
             transcription_id=obj.id, revision=0,
             snapshot={
+                "title": obj.title,
                 "full_text": original["full_text"],
                 "segments_json": _normalize_segments(original.get("segments_json")),
                 "speaker_names": dict(original.get("speaker_names") or {}),
