@@ -190,19 +190,26 @@ async def list_jobs(user_id: str, *, active_only: bool = False) -> list[Transcri
 def job_status_payload(job: TranscriptionJob) -> dict[str, Any]:
     """Public JSON shape returned by the jobs API."""
     result = job.result or {}
+    # Commit the durable result first, but don't end polling until the worker
+    # has finished its cleanup. Cancel and resumable failures remain immediate.
+    worker = _task_registry.get(job.id)
+    finalizing = (
+        worker is not None and not worker.done()
+        and job.status in ("completed", "failed") and not _has_retry_window(job)
+    )
     return {
         "id": job.id,
-        "status": job.status,
-        "stage": job.stage,
-        "progress": job.progress,
+        "status": "processing" if finalizing else job.status,
+        "stage": "saving" if finalizing else job.stage,
+        "progress": min(job.progress, 0.97) if finalizing else job.progress,
         "filename": job.input_filename,
         "created_at": job.created_at.isoformat() + "Z" if job.created_at else None,
         "updated_at": job.updated_at.isoformat() + "Z" if job.updated_at else None,
         "started_at": job.started_at.isoformat() + "Z" if job.started_at else None,
-        "finished_at": job.finished_at.isoformat() + "Z" if job.finished_at else None,
-        "error": job.error,
-        "saved_transcription_id": job.saved_transcription_id,
-        "result": job.result if job.status == "completed" else None,
+        "finished_at": job.finished_at.isoformat() + "Z" if job.finished_at and not finalizing else None,
+        "error": None if finalizing else job.error,
+        "saved_transcription_id": None if finalizing else job.saved_transcription_id,
+        "result": job.result if job.status == "completed" and not finalizing else None,
         "retryable": _has_retry_window(job) and _input_exists(job),
         **{key: result.get(key) for key in _PUBLIC_PROGRESS_KEYS},
     }

@@ -4,9 +4,9 @@ import os
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select, update
 from sqlalchemy import func as sa_func
@@ -16,9 +16,21 @@ from gigaam_transcriber.auth import get_current_user
 from gigaam_transcriber.clock import local_timestamp
 from gigaam_transcriber.database import get_db
 from gigaam_transcriber.insights import extract_action_items, generate_suggested_steps
+from gigaam_transcriber.library_filters import (
+    LibraryDate,
+    TagList,
+    library_conditions,
+    tag_suggestions,
+    tags_for,
+)
 from gigaam_transcriber.limits import check_limit
 from gigaam_transcriber.mindmap import generate_mindmap_markdown
-from gigaam_transcriber.models import SavedTranscription, TranscriptVersion, User
+from gigaam_transcriber.models import (
+    SavedTranscription,
+    SavedTranscriptionTag,
+    TranscriptVersion,
+    User,
+)
 from gigaam_transcriber.summarizer import LLMClient, generate_summary
 from gigaam_transcriber.titles import generate_title
 from gigaam_transcriber.usage import track_usage
@@ -134,6 +146,7 @@ class SaveRequest(BaseModel):
     highlights: list[Highlight] = Field(default_factory=list, max_length=500)
     clean_fillers: bool | None = None
     use_dictionary: bool | None = None
+    tags: TagList = Field(default_factory=list)
 
     @field_validator("segments")
     @classmethod
@@ -141,6 +154,10 @@ class SaveRequest(BaseModel):
         if any(not isinstance(segment.get("text"), str) for segment in value or []):
             raise ValueError("Каждая реплика должна содержать текст")
         return value
+
+
+class TagsRequest(BaseModel):
+    tags: TagList
 
 
 class UpdateRequest(BaseModel):
@@ -209,10 +226,11 @@ class PublicShareResponse(BaseModel):
 
 # ── Helpers ──────────────────────────────────────────────────────────
 
-def _to_dict(t: SavedTranscription) -> dict[str, Any]:
+def _to_dict(t: SavedTranscription, tags: list[str]) -> dict[str, Any]:
     return {
         "id": t.id,
         "title": t.title,
+        "tags": tags,
         "full_text": t.full_text,
         "analysis_text": t.analysis_text,
         "analysis_stale": bool(t.analysis_text and t.analysis_revision != t.revision),
@@ -231,15 +249,28 @@ def _to_dict(t: SavedTranscription) -> dict[str, Any]:
     }
 
 
-def _to_list_item(t: SavedTranscription) -> dict[str, Any]:
+def _to_list_item(t: SavedTranscription, tags: list[str]) -> dict[str, Any]:
     return {
         "id": t.id,
         "title": t.title,
+        "tags": tags,
         "duration": t.duration,
         "language": t.language,
         "created_at": t.created_at,
         "updated_at": t.updated_at,
     }
+
+
+async def _owned_payload(db: AsyncSession, obj: SavedTranscription) -> dict[str, Any]:
+    return _to_dict(obj, (await tags_for(db, [obj.id]))[obj.id])
+
+
+def _add_tags(db: AsyncSession, transcription_id: str, tags: list[str]) -> None:
+    if tags:
+        db.add_all(
+            SavedTranscriptionTag(transcription_id=transcription_id, label=label, label_key=label.casefold())
+            for label in tags
+        )
 
 
 def _generate_default_title(duration: float) -> str:
@@ -297,9 +328,10 @@ async def create_transcription(
         language=body.language,
     )
     await insert_transcript(db, obj, original)
+    _add_tags(db, obj.id, body.tags)
     await db.commit()
     await db.refresh(obj)
-    return _to_dict(obj)
+    return _to_dict(obj, body.tags)
 
 
 @router.get("/saved-transcriptions")
@@ -307,29 +339,37 @@ async def list_transcriptions(
     q: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    tag: Annotated[list[str] | None, Query(max_length=20)] = None,
+    date_from: LibraryDate | None = None,
+    date_to: LibraryDate | None = None,
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
-    base = select(SavedTranscription).where(
-        SavedTranscription.user_id == _user.id,
-    )
-
-    if q:
-        base = base.where(
-            sa_func.lower(SavedTranscription.title).like(f"%{q.lower()}%")
-            | sa_func.lower(SavedTranscription.full_text).like(f"%{q.lower()}%")
-        )
-
-    count_stmt = select(sa_func.count()).select_from(base.subquery())
+    try:
+        conditions = library_conditions(_user.id, q, tag or [], date_from, date_to)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    count_stmt = select(sa_func.count()).select_from(SavedTranscription).where(*conditions)
     total = (await db.execute(count_stmt)).scalar_one()
 
-    stmt = base.order_by(SavedTranscription.created_at.desc()).limit(limit).offset(offset)
+    stmt = (select(SavedTranscription).where(*conditions)
+            .order_by(SavedTranscription.created_at.desc(), SavedTranscription.id)
+            .limit(limit).offset(offset))
     result = await db.execute(stmt)
     rows = result.scalars().all()
-    items = [_to_list_item(t) for t in rows]
+    tags = await tags_for(db, [t.id for t in rows])
+    items = [_to_list_item(t, tags[t.id]) for t in rows]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/library/tags")
+async def list_library_tags(
+    _user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, list[str]]:
+    return {"tags": await tag_suggestions(db, _user.id)}
 
 
 @router.get("/saved-transcriptions/{transcription_id}")
@@ -338,16 +378,33 @@ async def get_transcription(
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(SavedTranscription).where(
-            SavedTranscription.id == transcription_id,
-            SavedTranscription.user_id == _user.id,
-        )
+    obj = await _get_owned_transcription(transcription_id, _user, db)
+    return await _owned_payload(db, obj)
+
+
+@router.put("/saved-transcriptions/{transcription_id}/tags")
+async def replace_transcription_tags(
+    transcription_id: str,
+    body: TagsRequest,
+    _user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, list[str]]:
+    remove = delete(SavedTranscriptionTag).where(
+        SavedTranscriptionTag.transcription_id == transcription_id,
     )
-    obj = result.scalar_one_or_none()
-    if not obj:
-        raise HTTPException(status_code=404, detail="Transcription not found")
-    return _to_dict(obj)
+    if db.get_bind().dialect.name == "sqlite":
+        # A scoped write takes SQLite's write lock before the ownership read,
+        # preventing a concurrent meeting deletion from leaving orphan labels.
+        await db.execute(remove.where(select(SavedTranscription.id).where(
+            SavedTranscription.id == transcription_id, SavedTranscription.user_id == _user.id,
+        ).exists()))
+        await _get_owned_transcription(transcription_id, _user, db)
+    else:
+        await _get_owned_transcription(transcription_id, _user, db, lock=True)
+        await db.execute(remove)
+    _add_tags(db, transcription_id, body.tags)
+    await db.commit()
+    return {"tags": body.tags}
 
 
 @router.put("/saved-transcriptions/{transcription_id}")
@@ -390,7 +447,7 @@ async def update_transcription(
         changes["highlights"] = _marks(body.highlights, obj.duration)
     _reject_oversized(changes)
     if all(getattr(obj, key) == value for key, value in changes.items()):
-        return _to_dict(obj)
+        return await _owned_payload(db, obj)
     revision = obj.revision
     snapshot = {
         "title": obj.title, "full_text": obj.full_text, "segments_json": _normalize_segments(obj.segments_json),
@@ -413,7 +470,7 @@ async def update_transcription(
         ))
     await db.commit()
     await db.refresh(obj)
-    return _to_dict(obj)
+    return await _owned_payload(db, obj)
 
 
 @router.get("/saved-transcriptions/{transcription_id}/versions")
@@ -449,16 +506,9 @@ async def delete_transcription(
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(SavedTranscription).where(
-            SavedTranscription.id == transcription_id,
-            SavedTranscription.user_id == _user.id,
-        )
-    )
-    obj = result.scalar_one_or_none()
-    if not obj:
-        raise HTTPException(status_code=404, detail="Transcription not found")
-
+    obj = await _get_owned_transcription(transcription_id, _user, db, lock=True)
+    # SQLite deployments do not necessarily enforce FK cascades.
+    await db.execute(delete(SavedTranscriptionTag).where(SavedTranscriptionTag.transcription_id == obj.id))
     await db.execute(delete(TranscriptVersion).where(TranscriptVersion.transcription_id == obj.id))
     await db.delete(obj)
     await db.commit()
@@ -564,7 +614,7 @@ async def analyze_transcription(
         await db.commit()
         await db.refresh(obj)
         await track_usage(db, _user.id, "llm_call", 1.0)
-        return _to_dict(obj)
+        return await _owned_payload(db, obj)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -579,14 +629,13 @@ async def analyze_transcription(
 # ── Share endpoints ──────────────────────────────────────────────────
 
 async def _get_owned_transcription(
-    transcription_id: str, user: User, db: AsyncSession
+    transcription_id: str, user: User, db: AsyncSession, *, lock: bool = False,
 ) -> SavedTranscription:
-    result = await db.execute(
-        select(SavedTranscription).where(
-            SavedTranscription.id == transcription_id,
-            SavedTranscription.user_id == user.id,
-        )
+    stmt = select(SavedTranscription).where(
+        SavedTranscription.id == transcription_id,
+        SavedTranscription.user_id == user.id,
     )
+    result = await db.execute(stmt.with_for_update() if lock else stmt)
     obj = result.scalar_one_or_none()
     if not obj:
         # 404 (not 403) so other users' resource existence is never leaked

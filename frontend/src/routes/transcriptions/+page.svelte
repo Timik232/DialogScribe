@@ -5,6 +5,10 @@
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import TranscriptEditor, { type EditorDetail } from '$lib/components/TranscriptEditor.svelte';
+	import LibraryChat from '$lib/components/LibraryChat.svelte';
+	import LibraryTags from '$lib/components/LibraryTags.svelte';
+	import { listParams, MAX_LIBRARY_TAGS, type LibraryFilters, type ChatSource } from '$lib/services/library';
+	import { tick } from 'svelte';
 
 	interface TranscriptionDetail extends EditorDetail {
 		share_id: string | null;
@@ -12,6 +16,7 @@
 		share_revoked_at: string | null;
 		created_at: string;
 		updated_at: string;
+		tags: string[];
 	}
 
 	interface TranscriptionListItem {
@@ -21,6 +26,7 @@
 		language: string;
 		created_at: string;
 		share_id: string | null;
+		tags: string[];
 	}
 
 	interface ShareState {
@@ -35,6 +41,18 @@
 	let totalCount = $state(0);
 	let searchQuery = $state('');
 	let searchTimeout: ReturnType<typeof setTimeout> | null = null;
+	let selectedTags = $state<string[]>([]);
+	let availableTags = $state<string[]>([]);
+	let dateFrom = $state('');
+	let dateTo = $state('');
+	let listError = $state('');
+	let tagError = $state('');
+	let chatOpen = $state(false);
+	let listGeneration = 0;
+	let detailGeneration = 0;
+	let tagDirty = $state(false);
+	let filters = $derived<LibraryFilters>({ q: searchQuery, tags: selectedTags, from: dateFrom, to: dateTo });
+	let invalidDates = $derived(!!dateFrom && !!dateTo && dateFrom > dateTo);
 
 	let selectedId: string | null = $state(null);
 	let selectedDetail: TranscriptionDetail | null = $state(null);
@@ -53,6 +71,7 @@
 
 	onMount(() => {
 		loadTranscriptions();
+		loadTags();
 		const editId = page.url.searchParams.get('edit');
 		if (editId) openDetail(editId);
 	});
@@ -60,30 +79,43 @@
 	$effect(() => {
 		return () => {
 			stopAnalysisPolling();
+			if (searchTimeout) clearTimeout(searchTimeout);
+			listGeneration++;
+			detailGeneration++;
 		};
 	});
 
 	beforeNavigate((nav) => {
-		if (!nav.willUnload && editorDirty && !confirm('Уйти без сохранения изменений?')) nav.cancel();
+		if (!nav.willUnload && (editorDirty || tagDirty) && !confirm('Уйти без сохранения изменений?')) nav.cancel();
 	});
 
 	const PAGE_SIZE = 50;
 
-	async function loadTranscriptions(query?: string, append = false) {
+	async function loadTags() {
+		try {
+			availableTags = (await fetchApi<{ tags: string[] }>('GET', '/api/library/tags')).tags;
+			tagError = '';
+		} catch {
+			tagError = 'Не удалось загрузить список тегов.';
+		}
+	}
+
+	async function loadTranscriptions(_query?: string, append = false) {
+		if (invalidDates) return;
+		const request = ++listGeneration;
 		if (append) {
 			loadingMore = true;
 		} else {
 			loading = true;
 		}
 		try {
-			const params = new URLSearchParams();
-			if (query) params.set('q', query);
-			if (append) params.set('offset', String(transcriptions.length));
-			params.set('limit', String(PAGE_SIZE));
+			listError = '';
+			const params = listParams(filters, PAGE_SIZE, append ? transcriptions.length : 0);
 			const data = await fetchApi<{ items: TranscriptionListItem[]; total: number } | TranscriptionListItem[]>(
 				'GET',
 				`/api/saved-transcriptions?${params.toString()}`
 			);
+			if (request !== listGeneration) return;
 			if (Array.isArray(data)) {
 				// старый бэкенд без обёртки
 				transcriptions = append ? [...transcriptions, ...data] : data;
@@ -96,16 +128,19 @@
 				totalCount = append ? totalCount : 0;
 			}
 		} catch (e) {
+			if (request !== listGeneration) return;
 			console.error('Failed to load transcriptions:', e);
-			if (!append) transcriptions = [];
+			listError = 'Не удалось загрузить расшифровки. Попробуйте ещё раз.';
 		} finally {
-			loading = false;
-			loadingMore = false;
+			if (request === listGeneration) {
+				loading = false;
+				loadingMore = false;
+			}
 		}
 	}
 
 	function loadMore(): void {
-		if (loadingMore || transcriptions.length >= totalCount) return;
+		if (loading || loadingMore || invalidDates || transcriptions.length >= totalCount) return;
 		loadTranscriptions(searchQuery || undefined, true);
 	}
 
@@ -113,9 +148,28 @@
 
 	function onSearchInput() {
 		if (searchTimeout) clearTimeout(searchTimeout);
+		listGeneration++;
+		loading = true;
+		loadingMore = false;
 		searchTimeout = setTimeout(() => {
 			loadTranscriptions(searchQuery || undefined);
 		}, 300);
+	}
+
+	function changeFilters() {
+		if (searchTimeout) clearTimeout(searchTimeout);
+		listGeneration++;
+		loadingMore = false;
+		if (invalidDates) { loading = false; return; }
+		loadTranscriptions();
+	}
+
+	function clearFilters() {
+		searchQuery = '';
+		selectedTags = [];
+		dateFrom = '';
+		dateTo = '';
+		changeFilters();
 	}
 
 	function formatDuration(seconds: number): string {
@@ -125,29 +179,70 @@
 		return `${m}:${s.toString().padStart(2, '0')}`;
 	}
 
-	async function openDetail(id: string) {
+	async function openDetail(id: string, segmentIndex: number | null = null, sourceRevision: number | null = null) {
+		if (selectedDetail?.id === id) {
+			if (editorDirty && sourceRevision !== null) {
+				showToast('Сохраните изменения, чтобы перейти к фрагменту источника');
+			} else if (sourceRevision === selectedDetail.revision && segmentIndex !== null) {
+				document.getElementById(`editor-turn-${segmentIndex}`)?.scrollIntoView({ block: 'center' });
+				document.getElementById(`editor-turn-text-${segmentIndex}`)?.focus();
+			} else if (sourceRevision !== null && sourceRevision !== selectedDetail.revision) {
+				showToast('Источник относится к другой версии расшифровки');
+			}
+			return;
+		}
+		if (selectedId && (editorDirty || tagDirty) && !confirm('Открыть другую запись без сохранения изменений?')) return;
+		const request = ++detailGeneration;
 		selectedId = id;
+		selectedDetail = null;
+		editorDirty = false;
+		tagDirty = false;
 		stopAnalysisPolling();
 		try {
 			const data = await fetchApi<TranscriptionDetail>('GET', `/api/saved-transcriptions/${id}`);
+			if (request !== detailGeneration) return;
 			selectedDetail = data;
 			replaceState(`/transcriptions?edit=${encodeURIComponent(id)}`, page.state);
 			if (!data.analysis_text && data.full_text) {
 				startAnalysisPolling();
 			}
+			if (segmentIndex !== null && sourceRevision === data.revision) {
+				await tick();
+				document.getElementById(`editor-turn-${segmentIndex}`)?.scrollIntoView({ block: 'center' });
+				document.getElementById(`editor-turn-text-${segmentIndex}`)?.focus();
+			} else if (sourceRevision !== null && sourceRevision !== data.revision) showToast('Источник относится к другой версии расшифровки');
 		} catch (e) {
+			if (request !== detailGeneration) return;
 			console.error('Failed to load detail:', e);
 			selectedId = null;
+			showToast('Не удалось открыть расшифровку');
 		}
 	}
 
 	function closeDetail(force = false): void {
-		if (!force && editorDirty && !confirm('Закрыть без сохранения изменений?')) return;
+		if (!force && (editorDirty || tagDirty) && !confirm('Закрыть без сохранения изменений?')) return;
+		detailGeneration++;
 		stopAnalysisPolling();
 		selectedId = null;
 		selectedDetail = null;
 		editorDirty = false;
+		tagDirty = false;
 		replaceState('/transcriptions', page.state);
+	}
+
+	function tagsSaved(id: string, tags: string[]) {
+		if (selectedDetail?.id === id) {
+			selectedDetail.tags = tags;
+			tagDirty = false;
+		}
+		const item = transcriptions.find((entry) => entry.id === id);
+		if (item) item.tags = tags;
+		loadTags();
+		loadTranscriptions();
+	}
+
+	function openSource(source: ChatSource) {
+		openDetail(source.transcription_id, source.segment_index, source.revision);
 	}
 
 	function onEditorSaved(detail: EditorDetail): void {
@@ -362,10 +457,36 @@
 			placeholder="Поиск расшифровок..."
 			bind:value={searchQuery}
 			oninput={onSearchInput}
+			aria-label="Поиск расшифровок"
 		/>
+		<div class="filter-row">
+			<label>С даты <input class="input" type="date" bind:value={dateFrom} onchange={changeFilters} /></label>
+			<label>По дату <input class="input" type="date" bind:value={dateTo} onchange={changeFilters} /></label>
+			<label>Тег
+				<select class="input" value="" disabled={selectedTags.length >= MAX_LIBRARY_TAGS} onchange={(event) => { const tag = event.currentTarget.value; event.currentTarget.value = ''; if (tag && selectedTags.length < MAX_LIBRARY_TAGS && !selectedTags.includes(tag)) { selectedTags = [...selectedTags, tag]; changeFilters(); } }}>
+					<option value="">Выберите тег</option>
+					{#each availableTags.filter((tag) => !selectedTags.includes(tag)) as tag}<option value={tag}>{tag}</option>{/each}
+				</select>
+			</label>
+			<button class="btn btn-secondary" onclick={clearFilters}>Сбросить фильтры</button>
+		</div>
+		{#if selectedTags.length}
+			<div class="filter-chips" aria-label="Выбранные теги">
+				{#each selectedTags as tag}<button class="filter-chip" onclick={() => { selectedTags = selectedTags.filter((item) => item !== tag); changeFilters(); }} aria-label="Убрать тег {tag}">{tag} ×</button>{/each}
+				<span class="filter-hint">{selectedTags.length >= MAX_LIBRARY_TAGS ? 'Выбрано 20 тегов. Уберите один, чтобы выбрать другой.' : 'Все выбранные теги'}</span>
+			</div>
+		{/if}
+		{#if invalidDates}<p class="filter-error" role="alert">Начальная дата позже конечной.</p>{/if}
+		{#if tagError}<p class="filter-error" role="alert">{tagError} <button class="text-button" onclick={loadTags}>Повторить</button></p>{/if}
 	</div>
+	<div class="chat-toggle"><button class="btn btn-secondary" aria-expanded={chatOpen} onclick={() => chatOpen = !chatOpen}>{chatOpen ? 'Скрыть чат по библиотеке' : 'Чат по библиотеке'}</button></div>
+	<div hidden={!chatOpen}><LibraryChat {filters} onsource={openSource} /></div>
 
-	{#if loading}
+	{#if invalidDates}
+		<div class="empty-state"><p>Исправьте диапазон дат.</p></div>
+	{:else if listError}
+		<div class="empty-state" role="alert"><p>{listError}</p><button class="btn btn-secondary" onclick={() => loadTranscriptions()}>Повторить</button></div>
+	{:else if loading}
 		<div class="grid" aria-busy="true">
 			{#each Array(6) as _}
 				<div class="card transcription-card skeleton-card">
@@ -380,9 +501,9 @@
 		</div>
 	{:else if transcriptions.length === 0}
 		<div class="empty-state">
-			{#if searchQuery}
-				<p>Ничего не найдено по «{searchQuery}»</p>
-				<button class="btn btn-secondary" onclick={() => { searchQuery = ''; loadTranscriptions(); }}>Сбросить поиск</button>
+			{#if searchQuery || selectedTags.length || dateFrom || dateTo}
+				<p>По выбранным фильтрам ничего не найдено</p>
+				<button class="btn btn-secondary" onclick={clearFilters}>Сбросить фильтры</button>
 			{:else}
 				<p>Нет сохранённых расшифровок</p>
 				<a href="/transcribe" class="btn btn-primary">Загрузить файл</a>
@@ -410,6 +531,7 @@
 						<span class="badge">{formatDuration(item.duration)}</span>
 						<span class="badge">{item.language}</span>
 					</div>
+					{#if item.tags?.length}<div class="card-meta">{#each item.tags as tag}<span class="badge tag-badge">{tag}</span>{/each}</div>{/if}
 				</div>
 			{/each}
 		</div>
@@ -452,6 +574,9 @@
 						{/if}
 						· Версия {selectedDetail.revision}
 					</p>
+					{#key selectedDetail.id}
+						<LibraryTags id={selectedDetail.id} tags={selectedDetail.tags ?? []} suggestions={availableTags} onsaved={tagsSaved} ondirty={(value) => tagDirty = value} />
+					{/key}
 
 					{#key selectedDetail.id}
 						<TranscriptEditor detail={selectedDetail} onsaved={onEditorSaved} ondirty={(value) => (editorDirty = value)} />
@@ -590,6 +715,13 @@
 	.search-bar {
 		margin-bottom: 1rem;
 	}
+	.filter-row, .filter-chips { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-2); margin-top: var(--space-3); }
+	.filter-row label { display: flex; flex: 1 1 10rem; flex-direction: column; gap: var(--space-2); color: var(--color-text); font-size: var(--text-small); }
+	.filter-chip { background: var(--color-card); color: var(--color-text); border: 1px solid var(--color-border); border-radius: var(--radius); padding: var(--space-2); cursor: pointer; overflow-wrap: anywhere; }
+	.filter-hint { color: var(--color-muted); font-size: var(--text-small); }
+	.filter-error { color: var(--color-error-text); margin-top: var(--space-2); font-size: var(--text-small); }
+	.text-button { border: 0; background: none; color: var(--color-cta); cursor: pointer; text-decoration: underline; font: inherit; }
+	.chat-toggle { margin-bottom: var(--space-4); }
 
 	/* Grid */
 	.grid {
@@ -636,6 +768,7 @@
 		border: 1px solid var(--color-border);
 		white-space: nowrap;
 	}
+	.tag-badge { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 
 	/* Empty */
 	.empty {

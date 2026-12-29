@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from heapq import merge
 from typing import Annotated, Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationError
@@ -12,15 +12,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.models import UserSettings
+from gigaam_transcriber.speech_fillers import TextEdit, filler_edits
 
 _OUTPUT_CHARS: Final = 1_000_000
 _TERM = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-_FILLER_TOKENS = re.compile(
-    r"(?<![\w-])(?:э(?:-э)+|м(?:-м)+|эм+|э+|"
-    r"(?P<phrase>ну|типа|как[ \t]+бы|короче[ \t]+говоря|так[ \t]+сказать|в[ \t]+общем-то))"
-    r"(?![\w-])",
-    re.IGNORECASE,
-)
 
 
 class AmbiguousDictionaryError(ValueError):
@@ -100,7 +95,7 @@ def _word(char: str) -> bool:
     return char.isalnum() or char == "_"
 
 
-def _dictionary_edits(text: str, root: _AliasNode) -> Iterator[tuple[int, int, str]]:
+def _dictionary_matches(text: str, root: _AliasNode) -> Iterator[TextEdit]:
     start = 0
     while start < len(text):
         if start and _word(text[start - 1]):
@@ -125,40 +120,55 @@ def _dictionary_edits(text: str, root: _AliasNode) -> Iterator[tuple[int, int, s
         if replacement is None:
             start += 1
             continue
-        if replacement != text[start:longest]:
-            yield start, longest, replacement
+        yield TextEdit(start, longest, replacement, fold=True)
         start = longest
 
 
-def _replace_dictionary(
-    texts: list[str], root: _AliasNode, limit: int
+def _edit_group(
+    texts: list[str], root: _AliasNode | None, clean: bool, limit: int
 ) -> tuple[list[str], list[tuple[int, int]]]:
-    """Return edited turns and (replacement turn, fully consumed turn) pairs."""
+    """Apply non-overlapping edits to source offsets shared by neighboring turns."""
     source = " ".join(texts)
-    edits = _dictionary_edits(source, root)
+    matches = _dictionary_matches(source, root) if root is not None else iter(())
+    protected: list[tuple[int, int]] = []
+    if clean:
+        dictionary_edits = list(matches)
+        protected = [(edit.start, edit.stop) for edit in dictionary_edits]
+        matches = iter(dictionary_edits)
+    edits: Iterator[TextEdit] = (
+        edit for edit in matches if edit.replacement != source[edit.start:edit.stop]
+    )
+    if clean:
+        edits = merge(edits, filler_edits(source, protected), key=lambda edit: edit.start)
     edit = next(edits, None)
     output: list[str] = []
     folds: list[tuple[int, int]] = []
     offset = cursor = replacement_turn = 0
+    folding = False
     for turn, text in enumerate(texts):
         end = offset + len(text)
         if cursor > offset:
-            # A match from an earlier turn consumed this turn's prefix.
-            while cursor < end and source[cursor].isspace():
-                cursor += 1
-            if cursor >= end and text.strip():
-                folds.append((replacement_turn, turn))
+            if folding:
+                # Only dictionary replacements absorb the consumed turn's range.
+                while cursor < end and source[cursor].isspace():
+                    cursor += 1
+                if cursor >= end and text.strip():
+                    folds.append((replacement_turn, turn))
         else:
             cursor = offset
         parts: list[str] = []
-        while edit is not None and edit[0] < end:
-            start, stop, replacement = edit
-            limit -= start - cursor + len(replacement)
+        while edit is not None and edit.start <= end:
+            replacement = edit.replacement
+            if not edit.fold and edit.stop > end:
+                # The renderer supplies the space between surviving turns.
+                replacement = replacement.rstrip(" ")
+            limit -= edit.start - cursor + len(replacement)
             if limit < 0:
                 raise TranscriptOutputLimitError("Processed transcript is too large.")
-            parts.extend((source[cursor:start], replacement))
-            cursor = stop
+            parts.extend((source[cursor:edit.start], replacement))
+            cursor = edit.stop
             replacement_turn = turn
+            folding = edit.fold
             edit = next(edits, None)
         limit -= max(0, end - cursor)
         if limit < 0:
@@ -167,51 +177,6 @@ def _replace_dictionary(
         output.append("".join(parts))
         offset = end + 1
     return output, folds
-
-
-def _remove_fillers(text: str) -> str:
-    edits: list[tuple[int, int, bool]] = []
-    for token in _FILLER_TOKENS.finditer(text):
-        left, right = token.span()
-        while left > 0 and text[left - 1] in " \t":
-            left -= 1
-        while right < len(text) and text[right] in " \t":
-            right += 1
-        left_comma = left > 0 and text[left - 1] == ","
-        right_comma = right < len(text) and text[right] == ","
-        leading = left == 0 or text[left - 1] in "\n\r«([{.!?…"
-        if token["phrase"] and not (right_comma and (leading or left_comma)):
-            continue
-        if left_comma:
-            left -= 1
-        if right_comma:
-            right += 1
-            while right < len(text) and text[right] in " \t":
-                right += 1
-        has_comma = left_comma or right_comma
-        if edits and left <= edits[-1][1]:
-            prev_left, _, prev_comma = edits.pop()
-            edits.append((prev_left, right, prev_comma or has_comma))
-        else:
-            edits.append((left, right, has_comma))
-    if not edits:
-        return text
-
-    parts: list[str] = []
-    end = 0
-    for left, right, has_comma in edits:
-        parts.append(text[end:left])
-        if (
-            left
-            and right < len(text)
-            and (text[left - 1] not in "\n\r«([{" and text[right] not in "\n\r.,!?;:…»)]}")
-        ):
-            separator = ", " if has_comma and text[left - 1] not in ".!?…;:" else " "
-            parts.append(separator)
-        end = right
-    parts.append(text[end:])
-    cleaned = "".join(parts)
-    return cleaned if any(ch.isalnum() for ch in cleaned) else ""
 
 
 def _render_edited_lines(
@@ -252,11 +217,17 @@ def process_transcript(
         return full_text, segments
 
     raw_texts = [segment.get("text") or "" for segment in segments]
-    cleaned_texts = [_remove_fillers(text) for text in raw_texts] if clean else raw_texts
-    edited_texts = cleaned_texts
+    flat = bool(segments) and full_text == " ".join(raw_texts)
+    lines = bool(segments) and not flat and _render_edited_lines(
+        full_text, raw_texts, raw_texts
+    ) is not None
+    # Unaligned full text cannot establish where a turn or speaker boundary falls.
+    # Do not clean one representation independently of the other.
+    clean_segments = clean and (flat or lines)
+    edited_texts = raw_texts
     extended_ends: dict[int, float] = {}
     has_speaker_boundary = False
-    if root is not None:
+    if clean_segments or root is not None:
         segments_limit = max(_OUTPUT_CHARS, sum(map(len, raw_texts)))
         edited_texts = []
         start = 0
@@ -269,7 +240,7 @@ def process_transcript(
                 and segments[end].get("speaker") == speaker
             ):
                 end += 1
-            edited, folds = _replace_dictionary(cleaned_texts[start:end], root, segments_limit)
+            edited, folds = _edit_group(raw_texts[start:end], root, clean_segments, segments_limit)
             segments_limit -= sum(map(len, edited))
             edited_texts.extend(edited)
             for replacement_turn, consumed_turn in folds:
@@ -295,19 +266,20 @@ def process_transcript(
                 updated["end"] = extended_ends[index]
             processed.append(updated)
 
-    if segments and full_text == " ".join(raw_texts):
+    if flat:
         text = (
             full_text if processed == segments else " ".join(text for text in edited_texts if text)
         )
+    elif lines:
+        text = (
+            _render_edited_lines(full_text, raw_texts, edited_texts)
+            if processed != segments else full_text
+        )
+        assert text is not None
     else:
-        line_text = _render_edited_lines(full_text, raw_texts, edited_texts) if segments else None
-        if line_text is not None:
-            text = full_text if processed == segments else line_text
-        else:
-            text = _remove_fillers(full_text) if clean else full_text
-            # Unaligned text cannot reveal where a speaker boundary falls.
-            if root is not None and not has_speaker_boundary:
-                [text], _ = _replace_dictionary([text], root, max(_OUTPUT_CHARS, len(full_text)))
+        text = full_text
+        if (root is not None and not has_speaker_boundary) or (clean and not segments):
+            [text], _ = _edit_group([text], root, clean and not segments, max(_OUTPUT_CHARS, len(text)))
     if len(text) > max(_OUTPUT_CHARS, len(full_text)):
         raise TranscriptOutputLimitError("Processed transcript is too large.")
     if not text.strip() and (full_text.strip() or any(raw.strip() for raw in raw_texts)):
