@@ -187,3 +187,27 @@ def test_important_turns_and_corrected_names_in_analysis(editor, monkeypatch):
     assert "[Важно] B: Вторая" not in text
     assert "Вопрос" not in text
     assert not c.get(path).json()["analysis_stale"]
+
+
+def test_late_analysis_cannot_republish_removed_text(editor, monkeypatch):
+    c, factory = editor
+
+    async def finish_newer_analysis(*args):
+        async with factory() as other:
+            row = await other.get(SavedTranscription, "old")
+            row.full_text = "отредактировано"
+            row.revision = row.analysis_revision = 1
+            row.analysis_text = "новая сводка"
+            await other.commit()
+        return "удалённые сведения"
+
+    monkeypatch.setattr(routes, "_ensure_llm", lambda: None)
+    monkeypatch.setattr(routes, "check_limit", AsyncMock())
+    monkeypatch.setattr(routes, "track_usage", AsyncMock())
+    monkeypatch.setattr(routes, "generate_summary", finish_newer_analysis)
+    monkeypatch.setattr(routes, "generate_mindmap_markdown", lambda *_: "")
+    monkeypatch.setattr(routes, "extract_action_items", lambda *_: {})
+    monkeypatch.setattr(routes, "generate_suggested_steps", lambda *_: {})
+    response = c.post(f"{ROOT}/old/analyze")
+    assert c.get("/api/share/public").json()["analysis_text"] == "новая сводка"
+    assert response.status_code == 409

@@ -552,8 +552,15 @@ async def analyze_transcription(
             f"# Предлагаемые шаги\n{steps_text}"
         )
 
-        obj.analysis_text = analysis_text
-        obj.analysis_revision = obj.revision
+        written = await db.scalar(
+            update(SavedTranscription).where(
+                SavedTranscription.id == transcription_id,
+                SavedTranscription.user_id == _user.id,
+                SavedTranscription.revision == obj.revision,
+            ).values(analysis_text=analysis_text, analysis_revision=obj.revision).returning(SavedTranscription.id)
+        )
+        if not written:
+            raise HTTPException(409, "Расшифровка изменилась во время анализа. Запустите анализ заново.")
         await db.commit()
         await db.refresh(obj)
         await track_usage(db, _user.id, "llm_call", 1.0)
