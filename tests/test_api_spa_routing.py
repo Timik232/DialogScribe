@@ -64,6 +64,13 @@ def no_build(monkeypatch, tmp_path):
     return empty
 
 
+def test_meeting_prep_removed(client, fake_build):
+    for path in ("/meeting-prep", "/meeting-prep/", "/api/meeting-prep"):
+        assert client.get(path).status_code == 404
+    assert client.post("/api/meeting-prep", json={}).status_code in (404, 405)
+    assert client.get("/live-hints").status_code == 200
+
+
 class TestSpaContainment:
     def test_index_served_for_unknown_client_route(self, client, fake_build):
         resp = client.get("/some/client/route")

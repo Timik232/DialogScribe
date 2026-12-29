@@ -3,6 +3,7 @@
 	import { authStore } from '$lib/stores/auth';
 	import { fetchApi } from '$lib/services/api';
 	import AsrProviderSelect from '$lib/components/AsrProviderSelect.svelte';
+	import TranscriptDictionary from '$lib/components/TranscriptDictionary.svelte';
 	import { goto } from '$app/navigation';
 
 	interface UsageStat {
@@ -147,6 +148,7 @@
 			</div>
 		</div>
 
+		<TranscriptDictionary />
 		<button class="logout-btn" onclick={handleLogout}>Выйти</button>
 	</div>
 </div>

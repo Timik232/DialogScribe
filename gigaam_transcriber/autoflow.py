@@ -15,16 +15,17 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from gigaam_transcriber.data_models import TranscriptionResult
+from gigaam_transcriber.data_models import TranscriptionResult, TranscriptionSegment
 from gigaam_transcriber.insights import extract_action_items, generate_suggested_steps
 from gigaam_transcriber.mindmap import generate_mindmap_markdown
 from gigaam_transcriber.summarizer import SUMMARY_TEMPLATES, LLMClient, generate_summary
+from gigaam_transcriber.transcript_processing import original_snapshot, process_saved_input
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,7 @@ class AutoflowResult:
     suggested_steps: dict | None = None
     errors: list[str] = field(default_factory=list)
     stage_timings: dict[str, float] = field(default_factory=dict)
+    original_transcript: dict | None = field(default=None, repr=False)
 
 
 async def run_autoflow(
@@ -112,6 +114,18 @@ async def run_autoflow(
         transcription = await loop.run_in_executor(
             None, lambda: transcriber.transcribe(file_path, diarization=diarization, denoise=denoise)
         )
+        raw_segments = [segment.to_dict() for segment in transcription.segments]
+        text, segments = await process_saved_input(
+            db, user_id or "", transcription.text or "", raw_segments,
+            config.get("clean_fillers"), config.get("use_dictionary"),
+        )
+        if (text, segments) != (transcription.text or "", raw_segments):
+            result.original_transcript = original_snapshot(transcription.text, raw_segments)
+            transcription = replace(
+                transcription,
+                text=text,
+                segments=[TranscriptionSegment.from_dict(segment) for segment in segments],
+            )
         result.stage_timings["transcription"] = time.monotonic() - t0
         result.transcription_result = transcription
         emit(AutoflowStage.TRANSCRIBE, 0.35, "Транскрибация завершена")

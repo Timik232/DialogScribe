@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AudioUploader from '$lib/components/AudioUploader.svelte';
+	import TranscriptOptions from '$lib/components/TranscriptOptions.svelte';
 	import SummaryContent from '$lib/components/SummaryContent.svelte';
 	import MindmapViewer from '$lib/components/MindmapViewer.svelte';
 	import { fetchApi, fetchApiBlob } from '$lib/services/api';
@@ -87,6 +88,8 @@
 	let templateKey = $state('meeting');
 	let diarizationMode = $state('none');
 	let denoiseMode = $state('none');
+	let cleanFillers = $state(false);
+	let useDictionary = $state(true);
 	let includeInsights = $state(false);
 	let includeSummary = $state(true);
 	let includeMindmap = $state(true);
@@ -255,6 +258,8 @@
 					template_key: templateKey,
 					diarization_mode: diarizationMode,
 					denoise: denoiseMode,
+					clean_fillers: cleanFillers,
+					use_dictionary: useDictionary,
 					include_summary: includeSummary,
 					include_mindmap: includeMindmap,
 					include_insights: includeInsights,
@@ -401,6 +406,7 @@
 	<section class="card upload-section">
 		<h3>Аудио или видео файл</h3>
 		<AudioUploader onfile={onFileSelected} />
+		<TranscriptOptions bind:cleanFillers bind:useDictionary />
 
 		<div class="settings-row">
 			<div class="field">

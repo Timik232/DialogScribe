@@ -1,5 +1,6 @@
 <script lang="ts">
 	import AudioUploader from '$lib/components/AudioUploader.svelte';
+	import TranscriptOptions from '$lib/components/TranscriptOptions.svelte';
 	import AsrProviderSelect from '$lib/components/AsrProviderSelect.svelte';
 	import { ApiError, fetchApi, fetchApiBlob } from '$lib/services/api';
 	import { downloadBlob } from '$lib/services/downloads';
@@ -7,6 +8,7 @@
 	import { JobPoller, stageLabel, type JobStatus } from '$lib/services/jobs';
 	import { createJobRequestGuard } from '$lib/services/jobRequestGuard';
 	import { markReplaceable, ownsReplacement } from '$lib/services/transcriptionReplacement';
+	import { speakerPrefixedText } from '$lib/services/speakerText';
 	import { ensureNotificationPermission, notifyJobFinished, resetJobNotification } from '$lib/services/notifications';
 	import {
 		transcriptionStore,
@@ -36,6 +38,14 @@
 	let diarizationMode = $state('none');
 	let language = $state('');
 	let denoiseMode = $state('none');
+	let cleanFillers = $state(false);
+	let useDictionary = $state(true);
+	let savedId: string | null = $state(null);
+	let savedRevision = 0;
+	let speakerSaveError = $state('');
+	let speakerSaving = false;
+	let speakerDirty = false;
+	let speakerConflict = false;
 	let loading = $state(false);
 	let error = $state('');
 	let result: TranscriptionResult | null = $state(null);
@@ -177,6 +187,7 @@
 			loading = true;
 			result = null;
 			error = '';
+			resetSavedState();
 		}
 		if (job.status === 'completed' && job.result) {
 			const r = job.result;
@@ -203,6 +214,9 @@
 			activeJobId = null;
 			loading = false;
 			saved = Boolean(job.saved_transcription_id);
+			savedId = job.saved_transcription_id ?? null;
+			savedRevision = 'revision' in r && typeof r.revision === 'number' ? r.revision : 0;
+			speakerConflict = false;
 		} else if (job.status === 'failed') {
 			result = null;
 			error = job.error || 'Ошибка обработки';
@@ -344,7 +358,7 @@
 		error = '';
 		result = null;
 		currentJob = null;
-		saved = false;
+		resetSavedState();
 		jobStage = 'Загрузка файла';
 		jobProgress = 0;
 		resetJobNotification();
@@ -355,6 +369,8 @@
 			formData.append('file', selectedFile);
 			formData.append('diarization_mode', diarizationMode);
 			formData.append('denoise', denoiseMode);
+			formData.append('clean_fillers', String(cleanFillers));
+			formData.append('use_dictionary', String(useDictionary));
 			if (language.trim()) {
 				formData.append('language', language.trim());
 			}
@@ -407,10 +423,21 @@
 
 	// Убирает результат со страницы и из localStorage (store) — иначе он вернётся
 	// при следующем заходе. Сохранённая копия в истории расшифровок не трогается.
+	function resetSavedState(): void {
+		saved = false;
+		savedId = null;
+		savedRevision = 0;
+		speakerNames = {};
+		speakerDirty = false;
+		speakerConflict = false;
+		speakerSaveError = '';
+		editingSpeaker = null;
+		editingSpeakerValue = '';
+	}
+
 	function clearResult(): void {
 		result = null;
-		saved = false;
-		speakerNames = {};
+		resetSavedState();
 		activeTab = 'segments';
 		transcriptionStore.clear();
 		if (currentJob) forgetJob(currentJob.id);
@@ -435,6 +462,34 @@
 		}
 		editingSpeaker = null;
 		editingSpeakerValue = '';
+		speakerDirty = true;
+		void persistSpeakerNames();
+	}
+
+	async function persistSpeakerNames(): Promise<void> {
+		if (!savedId || speakerSaving || speakerConflict || !speakerDirty) return;
+		const id = savedId;
+		speakerSaving = true;
+		speakerDirty = false;
+		speakerSaveError = '';
+		try {
+			const response = await fetchApi<{ revision: number }>('PUT', `/api/saved-transcriptions/${encodeURIComponent(id)}`, {
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ speaker_names: { ...speakerNames }, revision: savedRevision })
+			});
+			if (savedId !== id) return;
+			savedRevision = response.revision;
+		} catch (e) {
+			if (savedId === id) {
+				speakerDirty = true;
+				speakerConflict = e instanceof ApiError && e.status === 409;
+				speakerSaveError = e instanceof Error ? e.message : 'Не удалось сохранить имена спикеров.';
+			}
+			return;
+		} finally {
+			speakerSaving = false;
+		}
+		if (savedId === id && speakerDirty) void persistSpeakerNames();
 	}
 
 	function cancelSpeakerEdit(): void {
@@ -469,11 +524,11 @@
 
 	function sendToAnalysis(): void {
 		if (!result) return;
-		let textToSend = result.text;
-		for (const [original, name] of Object.entries(speakerNames)) {
-			textToSend = textToSend.replaceAll(original, name);
-		}
-		transcriptionStore.set({ ...result, text: textToSend, speaker_names: speakerNames });
+		transcriptionStore.set({
+			...result,
+			text: speakerPrefixedText(result.segments, result.text, speakerNames),
+			speaker_names: speakerNames
+		});
 		goto('/analysis');
 	}
 
@@ -508,18 +563,24 @@
 		if (!result || saving || saved) return;
 		saving = true;
 		try {
-			await fetchApi('POST', '/api/saved-transcriptions', {
+			const created = await fetchApi<{ id: string; revision?: number }>('POST', '/api/saved-transcriptions', {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
 					// Без title: бэкенд генерирует заголовок-суть через LLM
 					full_text: result.text,
 					segments: result.segments || [],
 					speaker_names: speakerNames || {},
+					clean_fillers: false,
+					use_dictionary: false,
 					duration: result.duration || 0,
 					language: result.language || 'ru'
 				})
 			});
+			savedId = created.id;
+			savedRevision = created.revision ?? 0;
+			speakerConflict = false;
 			saved = true;
+			if (speakerDirty) void persistSpeakerNames();
 		} catch (e) {
 			console.error('Failed to save transcription:', e);
 		} finally {
@@ -542,6 +603,7 @@
 	<section class="card upload-section">
 		<h3>Аудио или видео файл</h3>
 		<AudioUploader onfile={onFileSelected} />
+		<TranscriptOptions bind:cleanFillers bind:useDictionary />
 
 		<div class="settings-row">
 			<div class="field">
@@ -653,12 +715,16 @@
 				<div style="margin: 0.75rem 0;">
 					{#if saved}
 						<button class="btn" disabled style="opacity: 0.6; cursor: default;">✓ Сохранено</button>
+						{#if savedId}<a class="btn btn-secondary" href="/transcriptions?edit={encodeURIComponent(savedId)}">Открыть в редакторе</a>{/if}
 					{:else}
 						<button class="btn btn-primary" onclick={saveTranscription} disabled={saving}>
 							{saving ? 'Сохранение...' : '💾 Сохранить'}
 						</button>
 					{/if}
 				</div>
+			{/if}
+			{#if speakerSaveError}
+				<p class="error-banner" role="alert">Не удалось сохранить имена спикеров: {speakerSaveError} Откройте редактор, чтобы проверить актуальную версию.</p>
 			{/if}
 
 			<div class="tabs">

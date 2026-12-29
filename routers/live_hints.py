@@ -6,6 +6,7 @@ from typing import Literal, cast
 
 import sqlalchemy
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
 from gigaam_transcriber.accumulator import SessionAccumulator
 from gigaam_transcriber.database import async_session_factory
@@ -16,11 +17,13 @@ from gigaam_transcriber.live_hints_models import (
     FeedbackAckMessage,
     HintFeedbackMessage,
     HintMessage,
+    LegacyCaptureTiming,
     SessionConfigMessage,
     StatusMessage,
     StreamAckMessage,
     StreamErrorMessage,
     StreamTranscriptMessage,
+    TimedTranscriptMessage,
     TranscriptMessage,
 )
 from gigaam_transcriber.live_hints_service import (
@@ -229,7 +232,7 @@ class _LiveHintsSession:
             try:
                 self._maybe_emit_interval_status(time.monotonic())
                 if item[0] == "audio":
-                    await self._process_audio(item[1], item[2])
+                    await self._process_audio(item[1], item[2], item[3])
                 elif item[0] == "hint_request":
                     await self._process_hint_request()
             except Exception:
@@ -352,14 +355,18 @@ class _LiveHintsSession:
             pos += len(words[i])
         return new_text[pos:].lstrip(" ,.!?;:-")
 
-    async def _process_audio(self, source: str, audio: bytes) -> None:
+    async def _process_audio(self, source: str, audio: bytes, origin: float | None) -> None:
         speaker = "user" if source == "mic" else "opponent"
         prefix = "[Вы]:" if speaker == "user" else "[Оппонент]:"
 
         _asr_start = time.time()
         invalid_before = self._invalid_count()
+        media_range = None
         try:
-            text = await self._adapter.process_chunk_bytes(audio, source)
+            if origin is None:
+                text = await self._adapter.process_chunk_bytes(audio, source)
+            else:
+                text, media_range = await self._adapter.process_timed_chunk_bytes(audio, source)
         except ASRError as e:
             logger.warning("ASR failed after provider retries: %s", e)
             await self._channel.send(
@@ -400,13 +407,13 @@ class _LiveHintsSession:
         segment = f"{prefix} {clean_text}"
         self._transcript_segments.append(segment)
 
-        await self._channel.send(
-            TranscriptMessage(
-                text=clean_text,
-                speaker=speaker,
-                timestamp=now,
-            ).model_dump()
-        )
+        transcript: TranscriptMessage
+        if origin is not None and media_range is not None:
+            start, end = (origin + offset for offset in media_range)
+            transcript = TimedTranscriptMessage(text=clean_text, speaker=speaker, timestamp=now, start=start, end=end)
+        else:
+            transcript = TranscriptMessage(text=clean_text, speaker=speaker, timestamp=now)
+        await self._channel.send(transcript.model_dump())
 
         self._accumulator.extract_facts_from_text(clean_text, now)
         self._accumulator.update_phase_from_text(clean_text)
@@ -554,6 +561,7 @@ class _LiveHintsSession:
                 )
                 return
             reply = StatusMessage(status="ready").model_dump()
+            reply["legacy_capture_timing"] = True
             if eligible:
                 reply["audio_protocols"] = [AUDIO_PROTOCOL]
             await self._channel.send(reply)
@@ -707,9 +715,11 @@ class _LiveHintsSession:
         stream = StreamSession(self._ws)
         self._frames = stream
 
+        timing: LegacyCaptureTiming | None = None
         try:
             while True:
                 kind, *rest = await self._receive(stream)
+                previous_timing, timing = timing, None
 
                 if kind == "audio":
                     source, audio = rest
@@ -717,10 +727,17 @@ class _LiveHintsSession:
                         self._stream.accept(source, audio)
                         continue
                     self._legacy_audio = True
-                    self._enqueue(("audio", source, audio))
+                    origin = previous_timing.origin if previous_timing and previous_timing.source == source else None
+                    self._enqueue(("audio", source, audio, origin))
                     continue
 
                 (raw,) = rest
+                if self._stream is None and raw.get("type") == "legacy_capture_timing":
+                    try:
+                        timing = LegacyCaptureTiming(**raw)
+                    except ValidationError:
+                        continue  # preserve transcription, but do not claim a range
+                    continue
                 await self._handle_control_message(raw)
 
         except _SessionEndedError:

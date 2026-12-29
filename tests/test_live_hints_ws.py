@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,6 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 
 import gigaam_transcriber.ws_protocol as ws_protocol
 import routers.live_hints as live_hints_router
+from gigaam_transcriber import live_hints_service
 from gigaam_transcriber.auth import create_access_token
 
 USER_ID = "11111111-1111-1111-1111-111111111111"
@@ -122,7 +124,42 @@ class TestLiveHintsWsProtocol:
         app.state.adapter.process_chunk_bytes.assert_any_call(audio, "mic")
         app.state.adapter.process_chunk_bytes.assert_any_call(audio, "tab")
         assert "seq" in reply and "seq" in reply2 and reply2["seq"] > reply["seq"]
+        assert all("start" not in msg and "end" not in msg for msg in (reply, reply2))
         app.state.adapter.close.assert_awaited()
+
+    def test_legacy_capture_range_uses_webm_pts_and_only_the_matching_frame(self, ws_env, monkeypatch):
+        app = make_app(monkeypatch)
+        provider = AsyncMock()
+        provider.transcribe_raw.side_effect = ["first turn", "second turn", "third turn"]
+        monkeypatch.setattr(live_hints_service, "get_asr_provider", lambda **_: provider)
+        monkeypatch.setattr(live_hints_router, "AudioAdapter", live_hints_service.AudioAdapter)
+        # A later fragment of an epoch: decoded media begins at 2s, not 0s.
+        webm = subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1",
+             "-c:a", "libopus", "-output_ts_offset", "2", "-f", "webm", "pipe:1"],
+            timeout=10,
+        )
+        with TestClient(app) as client, client.websocket_connect("/api/live-hints/ws") as ws:
+            ws.send_text(auth_frame())
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_json({"type": "session_config", "template_key": "meeting", "hints_enabled": False})
+            assert ws.receive_json()["legacy_capture_timing"] is True
+
+            ws.send_json({"type": "legacy_capture_timing", "source": "mic", "origin": 4.5})
+            ws.send_bytes(b"\x01" + webm)
+            reply = ws.receive_json()
+            assert reply["text"] == "first turn"
+            assert reply["start"] == pytest.approx(6.5, abs=0.01)
+            assert reply["end"] == pytest.approx(6.6, abs=0.01)
+            assert reply["timestamp"] > 1_000_000_000
+
+            ws.send_json({"type": "legacy_capture_timing", "source": "mic", "origin": 10})
+            ws.send_bytes(b"\x02" + webm)
+            ws.send_bytes(b"\x01" + webm)
+            for expected in ("second turn", "third turn"):
+                untimed = ws.receive_json()
+                assert untimed["text"] == expected
+                assert "start" not in untimed and "end" not in untimed
 
     def test_query_token_rejected_4400(self, ws_env, monkeypatch):
         app = make_app(monkeypatch)

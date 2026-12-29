@@ -33,6 +33,7 @@ from gigaam_transcriber.audio_processor import AudioProcessor
 from gigaam_transcriber.database import async_session_factory
 from gigaam_transcriber.exceptions import ASRError
 from gigaam_transcriber.models import TranscriptionJob
+from gigaam_transcriber.transcript_processing import original_snapshot, process_saved_input
 
 from .checkpoints import JobCheckpoint, clear_checkpoint
 
@@ -462,14 +463,28 @@ async def _process_job(job: TranscriptionJob, transcriber: Any, checkpoint: JobC
         }
         for s in result.segments
     ]
+    # Checkpoints contain raw ASR pieces. A retry only processes the newly
+    # assembled transcript, never a previously published job result.
+    async with async_session_factory() as db:
+        text, processed_segments = await process_saved_input(
+            db, user_id, result.text, segments,
+            params.get("clean_fillers"), params.get("use_dictionary"),
+        )
+    original = (
+        original_snapshot(result.text, segments)
+        if (text, processed_segments) != (result.text, segments)
+        else None
+    )
     result_payload = {
         **checkpoint.public,
-        "segments": segments,
+        "segments": processed_segments,
         "duration": result.duration,
-        "text": result.text,
+        "text": text,
         "language": result.language,
         "synthetic_whole_file": result.metadata.get("synthetic_whole_file", diarization == "none"),
+        "revision": 1 if original is not None else 0,
     }
+    persistence_payload = {**result_payload, "_original": original} if original else result_payload
 
     completion = {
         "status": "completed", "stage": "done", "progress": 1.0, "result": result_payload,
@@ -481,7 +496,7 @@ async def _process_job(job: TranscriptionJob, transcriber: Any, checkpoint: JobC
             saved = await persist_transcription_result(
                 db,
                 user_id,
-                result_payload,
+                persistence_payload,
                 origin="job",
                 filename=job.input_filename,
             )

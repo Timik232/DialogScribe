@@ -31,6 +31,16 @@ class AudioChunkMessage(BaseModel):
     source: Literal["mic", "tab"]
 
 
+class LegacyCaptureTiming(BaseModel):
+    """Recorded seconds at the WebM recorder's time zero, for the next binary frame only."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["legacy_capture_timing"]
+    source: Literal["mic", "tab"]
+    origin: float = Field(ge=0, allow_inf_nan=False, strict=True)
+
+
 class SessionConfigMessage(BaseModel):
     """Конфигурация сессии, отправляемая клиентом при старте.
 
@@ -88,6 +98,13 @@ class TranscriptMessage(BaseModel):
     text: str
     speaker: Literal["user", "opponent"]
     timestamp: float
+
+
+class TimedTranscriptMessage(TranscriptMessage):
+    """A v1 transcript with the decoded audio window in recorded seconds."""
+
+    start: float
+    end: float
 
 
 class HintMessage(BaseModel):

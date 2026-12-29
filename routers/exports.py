@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Literal
@@ -77,8 +78,13 @@ def _result_from_dict(obj: Dict[str, Any], speaker_names: Dict[str, str] | None 
 
     text = obj["text"]
     if speaker_names:
-        for original, replacement in speaker_names.items():
-            text = text.replace(original, replacement)
+        # Replace a line's label, never a name in the spoken text. Older
+        # clients also use inline SPEAKER_00 placeholders without a colon.
+        text = re.sub(
+            r"(?m)^(?P<label>[^:\n]{1,200})(?=:)|\bSPEAKER_\d+\b",
+            lambda match: speaker_names.get(match[0], match[0]),
+            text,
+        )
 
     return TranscriptionResult(
         text=text,

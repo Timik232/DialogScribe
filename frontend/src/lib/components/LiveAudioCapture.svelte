@@ -7,19 +7,24 @@
 		mode = 'legacy',
 		maxPacketSamples = 1600,
 		paused = false,
+		elapsedSeconds = 0,
 		onstart,
 		onstop,
+		onrecordingchange,
 		onchunk,
+		legacyOrigin,
 		onpacket
 	}: {
-		/** 'legacy' = v1 MediaRecorder (unchanged); 'stream' = v2 AudioWorklet. */
+		/** 'legacy' = v1 MediaRecorder; 'stream' = v2 AudioWorklet. */
 		mode?: 'legacy' | 'stream';
 		maxPacketSamples?: number;
-		/** Server barrier is active (v2): the indicator shows the paused state. */
 		paused?: boolean;
+		elapsedSeconds?: number;
 		onstart?: () => void | Promise<void>;
 		onstop?: (complete: boolean) => void;
-		onchunk?: (audio: ArrayBuffer, source: 'mic' | 'tab') => void;
+		onrecordingchange?: (recording: boolean) => void;
+		onchunk?: (audio: ArrayBuffer, source: 'mic' | 'tab', origin?: number) => void;
+		legacyOrigin?: () => number;
 		onpacket?: (source: LiveSourceName, samples: Int16Array) => void;
 	} = $props();
 
@@ -27,7 +32,6 @@
 	let tabAudioEnabled = $state(false);
 
 	let recording = $state(false);
-	let seconds = $state(0);
 	let status = $state<'idle' | 'recording' | 'error'>('idle');
 	let errorMessage = $state('');
 
@@ -35,9 +39,9 @@
 	let tabStream: MediaStream | null = null;
 	let micRecorder: MediaRecorder | null = null;
 	let tabRecorder: MediaRecorder | null = null;
-	let timerInterval: ReturnType<typeof setInterval> | null = null;
 	let micSendTimer: ReturnType<typeof setInterval> | null = null;
 	let tabSendTimer: ReturnType<typeof setInterval> | null = null;
+	let disposed = false;
 	let selectedMicId = $state("");
 
 	let streamCapture: PcmStreamCapture | null = null;
@@ -93,8 +97,13 @@
 	}
 
 	$effect(() => {
+		const captureMode = mode;
 		return () => {
-			if (mode === 'stream') halt();
+			if (captureMode === 'stream') halt();
+			else {
+				disposed = true;
+				cleanupStreams();
+			}
 		};
 	});
 
@@ -141,11 +150,12 @@
 			return new Blob([bytes], { type: mimeType });
 		}
 
+		const origin = legacyOrigin?.();
 		function sendBlob(blob: Blob): void {
 			if (blob.size < 100) return;
 			blob.arrayBuffer().then((buffer) => {
-				onchunk?.(buffer, source);
-			});
+				if (!disposed) onchunk?.(buffer, source, origin);
+			}).catch((err) => console.error('Live WebM chunk failed:', err));
 		}
 
 		function sendAccumulated(): void {
@@ -190,6 +200,20 @@
 		return { recorder, sendTimer };
 	}
 
+	export function resumeLegacyCapture(): void {
+		// Fresh WebM timestamps on resume; no chunk straddles a pause.
+		if (micStream && !micRecorder) {
+			const mic = createRecorder(micStream, 'mic');
+			micRecorder = mic.recorder;
+			micSendTimer = mic.sendTimer;
+		}
+		if (tabStream && !tabRecorder) {
+			const tab = createRecorder(tabStream, 'tab');
+			tabRecorder = tab.recorder;
+			tabSendTimer = tab.sendTimer;
+		}
+	}
+
 	async function startRecording(): Promise<void> {
 		errorMessage = '';
 		status = 'idle';
@@ -205,9 +229,7 @@
 					? { deviceId: { exact: selectedMicId } }
 					: true;
 				micStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints });
-				const mic = createRecorder(micStream, 'mic');
-				micRecorder = mic.recorder;
-				micSendTimer = mic.sendTimer;
+				if (disposed) { cleanupStreams(); return; }
 			}
 
 			if (tabAudioEnabled) {
@@ -223,9 +245,7 @@
 				}
 				tabStream = new MediaStream(audioTracks);
 				rawStream.getVideoTracks().forEach(t => t.stop());
-				const tab = createRecorder(tabStream, 'tab');
-				tabRecorder = tab.recorder;
-				tabSendTimer = tab.sendTimer;
+				if (disposed) { cleanupStreams(); return; }
 			}
 
 			if (!micEnabled && !tabAudioEnabled) {
@@ -234,15 +254,14 @@
 				return;
 			}
 
+			onstart?.();
+			onrecordingchange?.(true);
+			if (!paused) resumeLegacyCapture();
 			recording = true;
 			status = 'recording';
-			seconds = 0;
-			timerInterval = setInterval(() => {
-				seconds++;
-			}, 1000);
-			onstart?.();
 		} catch (err: unknown) {
 			cleanupStreams();
+			if (!disposed) onrecordingchange?.(false);
 			status = 'error';
 			if (err instanceof DOMException && err.message === 'No audio track captured') {
 				errorMessage = 'Не удалось захватить звук устройства. Попробуйте выбрать вкладку.';
@@ -311,10 +330,7 @@
 
 			recording = true;
 			status = 'recording';
-			seconds = 0;
-			timerInterval = setInterval(() => {
-				seconds++;
-			}, 1000);
+			onrecordingchange?.(true);
 		} catch (err: unknown) {
 			micStream?.getTracks().forEach((t) => t.stop());
 			tabStream?.getTracks().forEach((t) => t.stop());
@@ -353,19 +369,15 @@
 			}
 			capture.halt();
 		}
-		if (timerInterval) {
-			clearInterval(timerInterval);
-			timerInterval = null;
-		}
-		seconds = 0;
 		recording = false;
 		status = 'idle';
+		onrecordingchange?.(false);
 		const result = complete;
 		tailIncomplete = false;
 		onstop?.(result);
 	}
 
-	function cleanupStreams(): void {
+	export function pauseLegacyCapture(): void {
 		if (micSendTimer) { clearInterval(micSendTimer); micSendTimer = null; }
 		if (tabSendTimer) { clearInterval(tabSendTimer); tabSendTimer = null; }
 		if (micRecorder && micRecorder.state !== 'inactive') {
@@ -374,12 +386,16 @@
 		if (tabRecorder && tabRecorder.state !== 'inactive') {
 			tabRecorder.stop();
 		}
+		micRecorder = null;
+		tabRecorder = null;
+	}
+
+	function cleanupStreams(): void {
+		pauseLegacyCapture();
 		micStream?.getTracks().forEach((t) => t.stop());
 		tabStream?.getTracks().forEach((t) => t.stop());
 		micStream = null;
 		tabStream = null;
-		micRecorder = null;
-		tabRecorder = null;
 	}
 
 	function stopRecording(): void {
@@ -389,14 +405,9 @@
 		}
 		cleanupStreams();
 
-		if (timerInterval) {
-			clearInterval(timerInterval);
-			timerInterval = null;
-		}
-		seconds = 0;
-
 		recording = false;
 		status = 'idle';
+		onrecordingchange?.(false);
 		onstop?.(true);
 	}
 </script>
@@ -415,12 +426,12 @@
 	{:else}
 		<div class="recording-indicator" class:paused>
 			<span class="pulse-dot"></span>
-			<span class="timer">{formatDuration(seconds)}</span>
+			<span class="timer">{formatDuration(elapsedSeconds)}</span>
 			<button class="btn-stop" onclick={stopRecording} type="button" disabled={draining}>
 				<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
 					<rect x="6" y="6" width="12" height="12" rx="1" />
 				</svg>
-				{draining ? 'Завершение…' : paused && mode === 'stream' ? 'Пауза' : 'Стоп'}
+				{draining ? 'Завершение…' : paused ? 'Пауза' : 'Стоп'}
 			</button>
 		</div>
 	{/if}

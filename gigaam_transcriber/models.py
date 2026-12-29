@@ -125,6 +125,9 @@ class SavedTranscription(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     full_text: Mapped[str] = mapped_column(Text, nullable=False)
     analysis_text: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    analysis_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    highlights: Mapped[list | None] = mapped_column(JSON, nullable=True)
     segments_json: Mapped[list] = mapped_column("segments_json", JSON, nullable=True, default=list)
     speaker_names: Mapped[dict] = mapped_column("speaker_names", JSON, nullable=True, default=dict)
     duration: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -141,8 +144,19 @@ class SavedTranscription(Base):
     user = relationship("User", backref="saved_transcriptions")
 
 
-# NOTE: the meeting_prep_plans table (migration 007) has no ORM mapping —
-# meeting-prep results are computed per request and never persisted.
+class TranscriptVersion(Base):
+    """Private snapshot before an edit. Revision zero is never rotated out."""
+
+    __tablename__ = "transcript_versions"
+    __table_args__ = (UniqueConstraint("transcription_id", "revision", name="uq_transcript_version"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    transcription_id: Mapped[str] = mapped_column(ForeignKey("saved_transcriptions.id", ondelete="CASCADE"))
+    revision: Mapped[int] = mapped_column(Integer)
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
 
 class TranscriptionCheckpoint(Base):
     """Private plan (-1) and acknowledged ASR pieces (0..n-1)."""
@@ -202,6 +216,7 @@ class TranscriptionJob(Base):
 
 class UserSettings(Base):
     __tablename__ = "user_settings"
+    transcript_options: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     user_id: Mapped[str] = mapped_column(

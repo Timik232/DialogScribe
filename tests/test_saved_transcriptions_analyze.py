@@ -23,6 +23,8 @@ def _mock_transcription(
     t.user_id = user_id
     t.full_text = full_text
     t.analysis_text = analysis_text
+    t.revision = 0
+    t.analysis_revision = 0
     t.title = "Test"
     t.segments_json = []
     t.speaker_names = {}
@@ -49,6 +51,13 @@ def _make_db(mock_transcription=None):
     result_mock.scalar_one_or_none.return_value = mock_transcription
     db.execute = AsyncMock(return_value=result_mock)
     db.commit = AsyncMock()
+    async def write_analysis(statement):
+        values = statement.compile().params
+        mock_transcription.analysis_text = values["analysis_text"]
+        mock_transcription.analysis_revision = values["analysis_revision"]
+        return mock_transcription.id
+
+    db.scalar = AsyncMock(side_effect=write_analysis)
     db.refresh = AsyncMock()
     return db
 
