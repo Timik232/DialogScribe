@@ -96,6 +96,7 @@ class LibraryMessage(BaseModel):
 class LibraryQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     question: str = Field(min_length=1, max_length=2000)
+    model: str | None = Field(default=None, max_length=MAX_MODEL_NAME_CHARS)
     history: list[LibraryMessage] = Field(default_factory=list, max_length=8)
     q: str | None = Field(default=None, max_length=500)
     tags: TagList = Field(default_factory=list)
@@ -277,6 +278,7 @@ async def library_chat(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
+    _validate_chat_model(body.model)
     user_id = user.id
     # Previous answers can quote meetings that have since been edited or removed.
     history = [m.model_dump() for m in body.history if m.role == "user"]
@@ -293,7 +295,7 @@ async def library_chat(
     # Release the read transaction while the model is working.
     await db.commit()
     try:
-        result = await asyncio.to_thread(ask, llm_client, body.question, history, passages, count)
+        result = await asyncio.to_thread(ask, llm_client, body.question, history, passages, count, model=body.model)
     except Exception as exc:
         logger.error("Library chat failed: %s (%s)", type(exc).__name__, get_correlation_id())
         raise api_error(502, "upstream_unavailable", "Не удалось получить ответ модели.") from None

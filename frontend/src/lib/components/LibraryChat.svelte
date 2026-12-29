@@ -1,10 +1,14 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { fetchApi } from '$lib/services/api';
 	import { formatDateTime } from '$lib/services/dates';
 	import { chatHistory, filterPayload, type ChatMessage, type ChatSource, type LibraryFilters } from '$lib/services/library';
 
 	let { filters, onsource }: { filters: LibraryFilters; onsource: (source: ChatSource) => void } = $props();
 	let scope = $state<'all' | 'filtered'>('all');
+	let models = $state<Array<{ id: string; name: string; local?: boolean }>>([]);
+	let selectedModel = $state('');
+	let modelsFailed = $state(false);
 	let messages = $state<ChatMessage[]>([]);
 	let question = $state('');
 	let loading = $state(false);
@@ -12,6 +16,18 @@
 	let generation = 0;
 	let previousFilter = '';
 	let invalidDates = $derived(!!filters.from && !!filters.to && filters.from > filters.to);
+
+	async function loadModels(): Promise<void> {
+		modelsFailed = false;
+		try {
+			const data = await fetchApi<{ models: typeof models }>('GET', '/api/models');
+			models = data.models ?? [];
+		} catch {
+			modelsFailed = true;
+		}
+	}
+
+	onMount(() => { void loadModels(); });
 
 	function reset(): void {
 		generation++;
@@ -38,7 +54,10 @@
 		try {
 			const result = await fetchApi<{ answer: string; meeting_count: number; sources: ChatSource[] }>('POST', '/api/library/chat', {
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ question: text, history, ...(scope === 'filtered' ? filterPayload(filters) : {}) })
+				body: JSON.stringify({
+					question: text, history, model: selectedModel || undefined,
+					...(scope === 'filtered' ? filterPayload(filters) : {})
+				})
 			});
 			if (generation !== request) return;
 			messages = [...messages, { role: 'assistant', content: result.answer, sources: result.sources, meetingCount: result.meeting_count }];
@@ -61,11 +80,24 @@
 		</div>
 		<button class="btn btn-secondary" type="button" onclick={() => { reset(); question = ''; }} disabled={!messages.length && !loading && !question} >Очистить диалог</button>
 	</div>
+	<div class="chat-settings">
 	<fieldset class="scope">
 		<legend>Область поиска</legend>
 		<label><input type="radio" name="library-scope" checked={scope === 'all'} onchange={() => { if (scope !== 'all') { scope = 'all'; reset(); } }} /> Все встречи</label>
 		<label><input type="radio" name="library-scope" checked={scope === 'filtered'} onchange={() => { if (scope !== 'filtered') { scope = 'filtered'; reset(); } }} /> Текущие фильтры</label>
 	</fieldset>
+	<label class="model">Модель
+		<select id="library-model" class="input" bind:value={selectedModel} disabled={loading}>
+			<option value="">По умолчанию</option>
+			{#each models as model (model.id)}
+				<option value={model.id}>{model.name}{model.local ? ' (локальная)' : ''}</option>
+			{/each}
+		</select>
+	</label>
+	</div>
+	{#if modelsFailed}
+		<p class="hint" role="status">Не удалось загрузить список моделей. <button class="source-link" onclick={loadModels}>Повторить</button></p>
+	{/if}
 	<div class="thread" aria-live="polite">
 		{#if messages.length === 0 && !loading}
 			<p class="hint">Задайте вопрос о встречах и уточняйте ответ в диалоге.</p>
@@ -115,7 +147,10 @@
 	.chat-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: var(--space-3); }
 	h2 { font-size: var(--text-heading); }
 	.hint { color: var(--color-muted); font-size: var(--text-small); }
-	.scope { display: flex; flex-wrap: wrap; gap: var(--space-3); border: 0; font-size: var(--text-small); }
+	.chat-settings { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); }
+	.model { display: grid; min-width: 0; flex: 1 1 16rem; max-width: 100%; gap: var(--space-2); font-size: var(--text-small); font-weight: 600; }
+	.model select { min-width: 0; width: 100%; font-weight: 400; }
+	.scope { display: flex; flex-wrap: wrap; gap: var(--space-3); border: 0; min-width: 0; font-size: var(--text-small); }
 	.scope legend { font-weight: 600; margin-bottom: var(--space-2); }
 	.scope label { display: inline-flex; gap: var(--space-2); align-items: center; }
 	.thread { display: flex; flex-direction: column; gap: var(--space-3); }
