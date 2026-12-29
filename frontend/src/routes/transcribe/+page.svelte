@@ -5,6 +5,8 @@
 	import { downloadBlob } from '$lib/services/downloads';
 	import { DIARIZATION_MODES, diarizationHint } from '$lib/services/diarizationModes';
 	import { JobPoller, stageLabel, type JobStatus } from '$lib/services/jobs';
+	import { createJobRequestGuard } from '$lib/services/jobRequestGuard';
+	import { markReplaceable, ownsReplacement } from '$lib/services/transcriptionReplacement';
 	import { ensureNotificationPermission, notifyJobFinished, resetJobNotification } from '$lib/services/notifications';
 	import {
 		transcriptionStore,
@@ -57,6 +59,8 @@
 	let replaceStoredResult = false;
 	let originalResult: TranscriptionResult | null = null;
 	let originalStoredValue: string | null = null;
+	let replacementToken: string | null = null;
+	const jobRequests = createJobRequestGuard();
 	const ACTIVE_JOB_KEY = 'ds.transcription.jobId';
 	const TRANSCRIPTION_KEY = 'dialogscribe_transcription';
 	const MODE_LABELS = {
@@ -75,6 +79,7 @@
 		void resumeActiveJobs();
 		return () => {
 			mounted = false;
+			jobRequests.dispose();
 			stopPolling();
 		};
 	});
@@ -107,7 +112,7 @@
 
 	function onFileSelected(file: File): void {
 		selectedFile = file;
-		error = '';
+		if (!retrying) error = '';
 	}
 
 	// ── Page-wide drag & drop ──
@@ -185,7 +190,7 @@
 			};
 			activeTab = result.segments.length ? 'segments' : 'text';
 			try {
-				if ((replaceStoredResult || originalResult === null) &&
+				if ((replaceStoredResult || originalResult === null || ownsReplacement(replacementToken)) &&
 					get(transcriptionStore) === originalResult &&
 					localStorage.getItem(TRANSCRIPTION_KEY) === originalStoredValue) {
 					transcriptionStore.set(result);
@@ -197,7 +202,7 @@
 			forgetJob(job.id);
 			activeJobId = null;
 			loading = false;
-			saved = true;
+			saved = Boolean(job.saved_transcription_id);
 		} else if (job.status === 'failed') {
 			result = null;
 			error = job.error || 'Ошибка обработки';
@@ -231,9 +236,19 @@
 				// Fall back to the server's active-job list.
 			}
 			if (remembered) {
-				activeJobId = remembered;
+				let jobId = remembered;
+				try {
+					const record = JSON.parse(remembered);
+					if (typeof record.id === 'string') {
+						jobId = record.id;
+						replacementToken = typeof record.replacementToken === 'string' ? record.replacementToken : null;
+					}
+				} catch {
+					// Legacy entries contain the job ID directly.
+				}
+				activeJobId = jobId;
 				result = null;
-				startPolling(remembered);
+				startPolling(jobId);
 				return;
 			}
 			const jobs = await fetchApi<JobStatus[]>('GET', '/api/jobs?active_only=true');
@@ -258,7 +273,7 @@
 
 	function rememberJob(jobId: string): void {
 		try {
-			localStorage.setItem(ACTIVE_JOB_KEY, jobId);
+			localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({ id: jobId, replacementToken }));
 		} catch {
 			// Active jobs can still be recovered from the server list.
 		}
@@ -266,7 +281,14 @@
 
 	function forgetJob(jobId: string): void {
 		try {
-			if (localStorage.getItem(ACTIVE_JOB_KEY) === jobId) localStorage.removeItem(ACTIVE_JOB_KEY);
+			const remembered = localStorage.getItem(ACTIVE_JOB_KEY);
+			let rememberedId = remembered;
+			try {
+				rememberedId = remembered ? JSON.parse(remembered).id : null;
+			} catch {
+				// Legacy entries contain the job ID directly.
+			}
+			if (rememberedId === jobId) localStorage.removeItem(ACTIVE_JOB_KEY);
 		} catch {
 			// Storage may be unavailable.
 		}
@@ -287,6 +309,7 @@
 			intervalMs: 2500,
 			onUpdate: handleJobUpdate,
 			onError: (err) => {
+				if (!mounted) return;
 				if (err instanceof ApiError && err.status === 404) {
 					stopPolling();
 					activeJobId = null;
@@ -302,9 +325,21 @@
 	}
 
 	async function transcribe(): Promise<void> {
-		if (!selectedFile) return;
+		if (!selectedFile || loading || retrying || !mounted) return;
+		const request = jobRequests.start();
+		if (!request) return;
 		captureStoredResult();
 		replaceStoredResult = true;
+		replacementToken = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+			byte.toString(16).padStart(2, '0')
+		).join('');
+		try {
+			if (markReplaceable(replacementToken, originalStoredValue)) {
+				originalStoredValue = localStorage.getItem(TRANSCRIPTION_KEY);
+			}
+		} catch {
+			// The current session can still show the completed result.
+		}
 		loading = true;
 		error = '';
 		result = null;
@@ -325,32 +360,39 @@
 			}
 
 			const job = await fetchApi<JobStatus>('POST', '/api/jobs', { body: formData });
+			if (!request.current()) return;
 			activeJobId = job.id;
 			rememberJob(job.id);
 			handleJobUpdate(job);
 			if (job.status === 'queued' || job.status === 'processing') startPolling(job.id);
 		} catch (e: any) {
+			if (!request.current()) return;
 			error = e?.message || 'Ошибка отправки файла';
 			loading = false;
+		} finally {
+			request.finish();
 		}
 	}
 
 	async function retryJob(): Promise<void> {
-		if (!currentJob || currentJob.status !== 'failed' || !currentJob.retryable || retrying) return;
+		if (!mounted || loading || !currentJob || currentJob.status !== 'failed' || !currentJob.retryable || retrying) return;
+		const request = jobRequests.start();
+		if (!request) return;
 		const jobId = currentJob.id;
 		retrying = true;
-		error = '';
 		try {
 			const job = await fetchApi<JobStatus>('POST', `/api/jobs/${jobId}/retry`);
-			if (!mounted) return;
+			if (!request.current()) return;
+			error = '';
 			rememberJob(job.id);
 			resetJobNotification();
 			handleJobUpdate(job);
 			if (job.status === 'queued' || job.status === 'processing') startPolling(job.id);
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Не удалось повторить обработку';
+			if (request.current()) error = e instanceof Error ? e.message : 'Не удалось повторить обработку';
 		} finally {
-			retrying = false;
+			if (request.current()) retrying = false;
+			request.finish();
 		}
 	}
 
@@ -538,7 +580,7 @@
 		<button
 			class="btn btn-primary transcribe-btn"
 			onclick={transcribe}
-			disabled={!selectedFile || loading}
+			disabled={!selectedFile || loading || retrying}
 		>
 			{#if loading}
 				<span class="spinner"></span>
@@ -580,7 +622,7 @@
 		<div class="error-banner" role="alert">
 			{error}
 			{#if currentJob?.status === 'failed' && currentJob.retryable}
-				<button class="btn btn-secondary" onclick={retryJob} disabled={retrying}>
+				<button class="btn btn-secondary" onclick={retryJob} disabled={retrying || loading}>
 					{retrying ? 'Повторяем…' : 'Повторить обработку'}
 				</button>
 			{/if}
