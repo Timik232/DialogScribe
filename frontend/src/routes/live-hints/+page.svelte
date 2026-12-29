@@ -13,6 +13,9 @@
 	import LiveAudioCapture from '$lib/components/LiveAudioCapture.svelte';
 	import TranscriptView from '$lib/components/TranscriptView.svelte';
 	import SpeakingStatsBar from '$lib/components/SpeakingStatsBar.svelte';
+	import TranscriptOptions from '$lib/components/TranscriptOptions.svelte';
+	import LiveHighlights from '$lib/components/LiveHighlights.svelte';
+	import { RecordingClock, closeInterval, normalizeSegment, prepareSave, type LiveHighlight, type TimedSegment } from '$lib/services/live-highlights';
 
 	type PendingDrain = 'none' | 'pause' | 'resume' | 'stop';
 
@@ -33,6 +36,14 @@
 	let copyState = $state<'idle' | 'ok'>('idle');
 	let saveState = $state<'idle' | 'saving' | 'saved' | 'error'>('idle');
 	let recordingPaused = $state(false);
+	let captureRecording = $state(false);
+	let clock = new RecordingClock();
+	let sessionOffset = 0;
+	let highlights = $state<LiveHighlight[]>([]);
+	let activeInterval = $state<number | null>(null);
+	let cleanFillers = $state(false);
+	let useDictionary = $state(true);
+	let savedId = $state<string | null>(null);
 	let sessionSeconds = $state(0);
 	let sessionTimer: ReturnType<typeof setInterval> | undefined;
 	/** 'legacy' = v1 MediaRecorder; 'stream' = negotiated pcm_stream_v2. */
@@ -52,11 +63,16 @@
 	);
 
 	const busy = $derived(pendingDrain !== 'none');
+	const canMark = $derived(sessionActive && captureRecording && !recordingPaused && !busy);
 	/** v2: save after the `stopped` ack, or an explicitly finalized incomplete result. */
 	const canSave = $derived(audioMode === 'legacy' || !sessionActive);
 
 	const totalWords = $derived(
 		transcriptSegments.reduce((acc, s) => acc + s.text.trim().split(/\s+/).filter(Boolean).length, 0)
+	);
+	/** Every committed segment carries normalized `start`/`end` in recorded seconds. */
+	const timedSegments = $derived<TimedSegment[]>(
+		transcriptSegments.map((segment) => ({ ...segment, start: segment.start ?? 0, end: segment.end ?? segment.start ?? 0 }))
 	);
 	const wordsPerMinute = $derived(
 		sessionSeconds > 0 ? Math.round((totalWords / sessionSeconds) * 60) : 0
@@ -65,7 +81,7 @@
 	function formatSessionDuration(total: number): string {
 		const h = Math.floor(total / 3600);
 		const m = Math.floor((total % 3600) / 60);
-		const s = total % 60;
+		const s = Math.floor(total % 60);
 		const mm = String(m).padStart(2, '0');
 		const ss = String(s).padStart(2, '0');
 		return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
@@ -91,24 +107,73 @@
 		if (saveState === 'saving' || transcriptSegments.length === 0 || !canSave) return;
 		saveState = 'saving';
 		try {
-			await fetchApi('POST', '/api/saved-transcriptions', {
+			const payload = prepareSave(timedSegments, highlights, activeInterval, clock.seconds(performance.now()));
+			const result = await fetchApi<{ id: string }>('POST', '/api/saved-transcriptions', {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
-					// Без title: бэкенд генерирует заголовок-суть через LLM
-					full_text: transcriptSegments.map((s) => `${s.speaker}: ${s.text}`).join('\n'),
-					segments: transcriptSegments,
-					speaker_names: {},
-					duration: sessionSeconds,
-					language: 'ru'
+					// Без title: бэкенд генерирует заголовок-суть через LLM.
+					// Текст уходит сырым: зачистку паразитов и словарь бэкенд делает один раз при сохранении.
+					...payload,
+					speaker_names: { user: 'Вы', opponent: 'Оппонент' },
+					language: 'ru',
+					clean_fillers: cleanFillers,
+					use_dictionary: useDictionary
 				})
 			});
 			saveState = 'saved';
+			savedId = result.id;
 			setTimeout(() => (saveState = 'idle'), 3000);
 		} catch (e) {
 			console.error('Failed to save transcript:', e);
 			saveState = 'error';
 			setTimeout(() => (saveState = 'idle'), 3000);
 		}
+	}
+
+	function pauseClock(): void {
+		clock.pause(performance.now());
+		sessionSeconds = clock.seconds(performance.now());
+	}
+
+	function resumeClock(): void {
+		if (captureRecording && !recordingPaused) clock.start(performance.now(), Date.now());
+	}
+
+	function handleCaptureChange(recording: boolean): void {
+		captureRecording = recording;
+		if (recording) resumeClock();
+		else pauseClock();
+	}
+
+	function finishInterval(): void {
+		if (activeInterval === null) return;
+		highlights = closeInterval(highlights, activeInterval, clock.seconds(performance.now()));
+		activeInterval = null;
+	}
+
+	function markPoint(): void {
+		if (!canMark || highlights.length >= 500) return;
+		highlights = [...highlights, { start: clock.seconds(performance.now()), end: null, label: '' }];
+	}
+
+	function toggleInterval(): void {
+		if (!canMark) return;
+		if (activeInterval !== null) {
+			finishInterval();
+		} else if (highlights.length < 500) {
+			activeInterval = highlights.length;
+			highlights = [...highlights, { start: clock.seconds(performance.now()), end: null, label: '' }];
+		}
+	}
+
+	function updateHighlight(index: number, label: string): void {
+		highlights = highlights.map((item, i) => i === index ? { ...item, label: label.slice(0, 200) } : item);
+	}
+
+	function removeHighlight(index: number): void {
+		highlights = highlights.filter((_, i) => i !== index);
+		if (activeInterval === index) activeInterval = null;
+		else if (activeInterval !== null && index < activeInterval) activeInterval--;
 	}
 
 	$effect(() => {
@@ -155,6 +220,9 @@
 	/** v2 failure path: keep committed text, drop drafts, stop capture, close. */
 	function handleInterruption(reason: keyof typeof INCOMPLETE_MESSAGES): void {
 		if (!sessionActive) return;
+		pauseClock();
+		finishInterval();
+		captureRecording = false;
 		stream = discardPreviews(stream);
 		capture?.halt();
 		if (wsClient) {
@@ -181,6 +249,7 @@
 		const client = wsClient;
 		if (!client || pendingDrain !== 'none') return false;
 		pendingDrain = kind;
+		pauseClock();
 		try {
 			await capture?.drain();
 			await client.control(kind);
@@ -204,7 +273,7 @@
 			const client = new LiveHintsClient();
 
 			client.onTranscript = (segment) => {
-				stream = applyTranscript(stream, segment);
+				stream = applyTranscript(stream, normalizeSegment(segment, clock, performance.now(), sessionOffset));
 			};
 
 			client.onPreview = (preview) => {
@@ -283,17 +352,25 @@
 
 			// v1 stays append-only across sessions (HEAD behaviour); only a v2
 			// session starts from a clean state.
-			if (mode === 'stream') stream = initialStreamState();
+			if (mode === 'stream') {
+				stream = initialStreamState();
+				clock = new RecordingClock();
+				highlights = [];
+				activeInterval = null;
+			}
+			sessionOffset = clock.seconds(performance.now());
+			savedId = null;
 			audioMode = mode;
 			streamRefused = false;
 			stopQueued = false;
 			wsClient = client;
 			sessionActive = true;
 			recordingPaused = false;
-			sessionSeconds = 0;
+			captureRecording = false;
+			sessionSeconds = clock.seconds(performance.now());
 			sessionTimer = setInterval(() => {
-				if (!recordingPaused) sessionSeconds++;
-			}, 1000);
+				sessionSeconds = clock.seconds(performance.now());
+			}, 250);
 		} catch (err) {
 			console.error('Failed to start session:', err);
 			sessionStatus = 'error';
@@ -310,6 +387,9 @@
 			}
 			if (!(await barrier('stop'))) return;
 		}
+		pauseClock();
+		finishInterval();
+		captureRecording = false;
 		if (wsClient) {
 			wsClient.disconnect();
 			wsClient = null;
@@ -351,6 +431,8 @@
 	async function togglePause(): Promise<void> {
 		if (audioMode !== 'stream' || !sessionActive) {
 			recordingPaused = !recordingPaused;
+			if (recordingPaused) pauseClock();
+			else resumeClock();
 			return;
 		}
 		if (busy) return;
@@ -368,6 +450,7 @@
 			wsClient?.beginEpoch();
 			capture?.resumeCapture();
 			recordingPaused = false;
+			resumeClock();
 		} catch (err) {
 			const code = err instanceof LiveNegotiationError ? err.code : '';
 			handleInterruption(code === 'timeout' ? 'timeout' : 'incomplete');
@@ -528,6 +611,8 @@
 			onpacket={handlePcmPacket}
 			onstart={gateCaptureStart}
 			onstop={handleCaptureStopped}
+			onrecordingchange={handleCaptureChange}
+			elapsedSeconds={sessionSeconds}
 		/>
 	{/if}
 
@@ -553,6 +638,22 @@
 				{/if}
 			</div>
 			<SpeakingStatsBar segments={transcriptSegments} />
+			<LiveHighlights
+				{highlights}
+				{activeInterval}
+				{canMark}
+				segments={timedSegments}
+				onpoint={markPoint}
+				oninterval={toggleInterval}
+				onlabel={updateHighlight}
+				onremove={removeHighlight}
+			/>
+			<div class="save-options">
+				<TranscriptOptions bind:cleanFillers bind:useDictionary />
+				{#if savedId}
+					<a href={`/transcriptions?edit=${encodeURIComponent(savedId)}`}>Открыть сохранённую расшифровку</a>
+				{/if}
+			</div>
 			<div class="column-body" bind:this={transcriptContainer}>
 				{#if transcriptSegments.length > 0}
 					<TranscriptView segments={transcriptSegments}>
@@ -752,6 +853,14 @@
 	.transcript-actions {
 		display: flex;
 		gap: 0.5rem;
+	}
+
+	.save-options {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-3);
+		margin: var(--space-3) 0;
 	}
 
 	.btn-pause {

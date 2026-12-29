@@ -1,7 +1,18 @@
 <script lang="ts">
 	import { formatDateTime, parseServerDate } from '$lib/services/dates';
 	import { fetchApi } from '$lib/services/api';
+	import { beforeNavigate, replaceState } from '$app/navigation';
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
+	import TranscriptEditor, { type EditorDetail } from '$lib/components/TranscriptEditor.svelte';
+
+	interface TranscriptionDetail extends EditorDetail {
+		share_id: string | null;
+		share_expires_at: string | null;
+		share_revoked_at: string | null;
+		created_at: string;
+		updated_at: string;
+	}
 
 	interface TranscriptionListItem {
 		id: string;
@@ -10,22 +21,6 @@
 		language: string;
 		created_at: string;
 		share_id: string | null;
-	}
-
-	interface TranscriptionDetail {
-		id: string;
-		title: string;
-		full_text: string;
-		analysis_text: string | null;
-		segments_json: Array<{ text: string; start: number; end: number; speaker?: string }>;
-		speaker_names: Record<string, string>;
-		duration: number;
-		language: string;
-		share_id: string | null;
-		share_expires_at: string | null;
-		share_revoked_at: string | null;
-		created_at: string;
-		updated_at: string;
 	}
 
 	interface ShareState {
@@ -43,9 +38,7 @@
 
 	let selectedId: string | null = $state(null);
 	let selectedDetail: TranscriptionDetail | null = $state(null);
-	let editTitle = $state('');
-	let editText = $state('');
-	let saving = $state(false);
+	let editorDirty = $state(false);
 	let deleting = $state(false);
 	let sharing = $state(false);
 	let analyzing = $state(false);
@@ -54,19 +47,24 @@
 	let expirySaving = $state(false);
 	let revoking = $state(false);
 	let toast = $state('');
-	let copySuccess = $state(false);
 	let copyAnalysisSuccess = $state(false);
 	let analysisPolling = $state(false);
 	let analysisPollTimer: ReturnType<typeof setInterval> | null = null;
 
 	onMount(() => {
 		loadTranscriptions();
+		const editId = page.url.searchParams.get('edit');
+		if (editId) openDetail(editId);
 	});
 
 	$effect(() => {
 		return () => {
 			stopAnalysisPolling();
 		};
+	});
+
+	beforeNavigate((nav) => {
+		if (!nav.willUnload && editorDirty && !confirm('Уйти без сохранения изменений?')) nav.cancel();
 	});
 
 	const PAGE_SIZE = 50;
@@ -133,8 +131,7 @@
 		try {
 			const data = await fetchApi<TranscriptionDetail>('GET', `/api/saved-transcriptions/${id}`);
 			selectedDetail = data;
-			editTitle = data.title;
-			editText = data.full_text;
+			replaceState(`/transcriptions?edit=${encodeURIComponent(id)}`, page.state);
 			if (!data.analysis_text && data.full_text) {
 				startAnalysisPolling();
 			}
@@ -144,32 +141,22 @@
 		}
 	}
 
-	function closeDetail() {
+	function closeDetail(force = false): void {
+		if (!force && editorDirty && !confirm('Закрыть без сохранения изменений?')) return;
 		stopAnalysisPolling();
 		selectedId = null;
 		selectedDetail = null;
+		editorDirty = false;
+		replaceState('/transcriptions', page.state);
 	}
 
-	async function saveChanges() {
-		if (!selectedDetail || saving) return;
-		saving = true;
-		try {
-			const saved = (await fetchApi('PUT', `/api/saved-transcriptions/${selectedDetail.id}`, {
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ title: editTitle, full_text: editText })
-			})) as Partial<TranscriptionDetail>;
-			selectedDetail.title = editTitle;
-			selectedDetail.full_text = editText;
-			// the server owns updated_at (it is "now" on its clock) — show that, not a guess
-			if (saved.updated_at) selectedDetail.updated_at = saved.updated_at;
-			showToast('Сохранено');
-			const idx = transcriptions.findIndex((t) => t.id === selectedDetail!.id);
-			if (idx !== -1) transcriptions[idx].title = editTitle;
-		} catch (e) {
-			console.error('Failed to save:', e);
-		} finally {
-			saving = false;
-		}
+	function onEditorSaved(detail: EditorDetail): void {
+		if (!selectedDetail || selectedDetail.id !== detail.id) return;
+		selectedDetail = { ...selectedDetail, ...detail };
+		editorDirty = false;
+		showToast('Сохранено');
+		const idx = transcriptions.findIndex((t) => t.id === detail.id);
+		if (idx !== -1) transcriptions[idx].title = detail.title;
 	}
 
 	async function deleteTranscription() {
@@ -178,7 +165,7 @@
 		deleting = true;
 		try {
 			await fetchApi('DELETE', `/api/saved-transcriptions/${selectedDetail.id}`);
-			closeDetail();
+			closeDetail(true);
 			await loadTranscriptions(searchQuery || undefined);
 		} catch (e) {
 			console.error('Failed to delete:', e);
@@ -187,7 +174,7 @@
 		}
 	}
 
-		async function toggleShare() {
+	async function toggleShare() {
 		if (!selectedDetail || sharing) return;
 		sharing = true;
 		try {
@@ -294,9 +281,13 @@
 			if (!confirm('Запустить анализ заново? Текущий результат будет заменён.')) return;
 		}
 		analyzing = true;
+		const id = selectedDetail.id;
+		const revision = selectedDetail.revision;
 		try {
-			const data = await fetchApi<{ analysis_text: string }>('POST', `/api/saved-transcriptions/${selectedDetail.id}/analyze`);
+			const data = await fetchApi<{ analysis_text: string }>('POST', `/api/saved-transcriptions/${id}/analyze`);
+			if (selectedDetail?.id !== id || selectedDetail.revision !== revision) return;
 			selectedDetail.analysis_text = data.analysis_text;
+			selectedDetail.analysis_stale = false;
 			showToast('Анализ готов');
 		} catch (e) {
 			console.error('Failed to analyze:', e);
@@ -316,10 +307,12 @@
 				stopAnalysisPolling();
 				return;
 			}
+			const id = selectedId;
 			try {
-				const data = await fetchApi<TranscriptionDetail>('GET', `/api/saved-transcriptions/${selectedId}`);
+				const data = await fetchApi<TranscriptionDetail>('GET', `/api/saved-transcriptions/${id}`);
+				if (selectedId !== id || !selectedDetail || data.revision !== selectedDetail.revision) return;
 				if (data.analysis_text) {
-					selectedDetail = data;
+					selectedDetail = { ...selectedDetail, analysis_text: data.analysis_text, analysis_stale: data.analysis_stale };
 					stopAnalysisPolling();
 				}
 			} catch (e) {
@@ -334,16 +327,6 @@
 			analysisPollTimer = null;
 		}
 		analysisPolling = false;
-	}
-
-	async function copyFullText() {
-		try {
-			await navigator.clipboard.writeText(editText);
-			copySuccess = true;
-			setTimeout(() => { copySuccess = false; }, 2000);
-		} catch {
-			/* clipboard unavailable */
-		}
 	}
 
 	async function copyAnalysisText() {
@@ -364,10 +347,8 @@
 		}, 3000);
 	}
 
-	function formatSegTime(s: number): string {
-		const m = Math.floor(s / 60);
-		const sec = Math.floor(s % 60);
-		return `${m}:${sec.toString().padStart(2, '0')}`;
+	function shareUrl(): string {
+		return `${window.location.origin}/share/${selectedDetail?.share_id ?? ''}`;
 	}
 </script>
 
@@ -445,10 +426,12 @@
 	{/if}
 
 	{#if selectedId}
-		{#if selectedDetail}
 		<div
 			class="overlay"
-			role="presentation"
+			role="dialog"
+			aria-modal="true"
+			aria-label="Расшифровка"
+			tabindex="-1"
 			onclick={(e) => {
 				if (e.target === e.currentTarget) closeDetail();
 			}}
@@ -456,110 +439,73 @@
 				if (e.key === 'Escape') closeDetail();
 			}}
 		>
-			<div class="form-card">
-				<div class="overlay-header">
-					<h2>Расшифровка</h2>
-					<button class="close-btn" onclick={closeDetail}>✕</button>
-				</div>
-				<p class="overlay-dates">
-					Сохранено: {formatDateTime(selectedDetail.created_at)}
-					{#if selectedDetail.updated_at && formatDateTime(selectedDetail.updated_at) !== formatDateTime(selectedDetail.created_at)}
-						· Изменено: {formatDateTime(selectedDetail.updated_at)}
-					{/if}
-				</p>
-
-				<div class="field">
-					<label for="tr-edit-title">Название</label>
-					<input id="tr-edit-title" type="text" class="input" bind:value={editTitle} />
-				</div>
-
-				<div class="field" style="position: relative;">
-					<label for="tr-edit-text">Текст</label>
-					<button class="copy-btn" onclick={copyFullText} title="Копировать">
-						{#if copySuccess}
-							<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-								<polyline points="20 6 9 17 4 12"/>
-							</svg>
-						{:else}
-							<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-								<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-								<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-							</svg>
+			{#if selectedDetail}
+				<div class="form-card">
+					<div class="overlay-header">
+						<h2>Расшифровка</h2>
+						<button class="close-btn" onclick={() => closeDetail()} aria-label="Закрыть">✕</button>
+					</div>
+					<p class="overlay-dates">
+						Сохранено: {formatDateTime(selectedDetail.created_at)}
+						{#if selectedDetail.updated_at && formatDateTime(selectedDetail.updated_at) !== formatDateTime(selectedDetail.created_at)}
+							· Изменено: {formatDateTime(selectedDetail.updated_at)}
 						{/if}
-					</button>
-					<textarea id="tr-edit-text" class="input" bind:value={editText} rows="15" style="resize: vertical;"></textarea>
-				</div>
+						· Версия {selectedDetail.revision}
+					</p>
 
-				{#if selectedDetail.analysis_text}
-					<div class="analysis-section" style="position: relative;">
-						<span class="field-label">Анализ</span>
-						<button class="copy-btn" onclick={copyAnalysisText} title="Копировать">
-							{#if copyAnalysisSuccess}
-								<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-									<polyline points="20 6 9 17 4 12"/>
-								</svg>
-							{:else}
-								<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-									<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-									<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-								</svg>
-							{/if}
-						</button>
-						<div class="analysis-content">{selectedDetail.analysis_text}</div>
-					</div>
-				{/if}
+					{#key selectedDetail.id}
+						<TranscriptEditor detail={selectedDetail} onsaved={onEditorSaved} ondirty={(value) => (editorDirty = value)} />
+					{/key}
 
-				{#if analysisPolling}
-					<div class="analysis-section" style="opacity: 0.7;">
-						<span class="field-label">Анализ ⏳</span>
-						<div class="analysis-content" style="color: var(--color-muted);">Анализ выполняется, подождите...</div>
-					</div>
-				{/if}
-
-				{#if selectedDetail.segments_json && selectedDetail.segments_json.length > 0}
-					<div class="segments-section">
-						<h4>Сегменты</h4>
-						<div class="segments-list">
-							{#each selectedDetail.segments_json as seg}
-								<div class="segment">
-									<span class="seg-time">{formatSegTime(seg.start)}</span>
-									{#if seg.speaker}
-										<span class="seg-speaker">{selectedDetail.speaker_names?.[seg.speaker] || seg.speaker}</span>
-									{/if}
-									<span class="seg-text">{seg.text}</span>
-								</div>
-							{/each}
+					{#if selectedDetail.analysis_text}
+						<div class="analysis-section" style="position: relative;">
+							<span class="field-label">Анализ</span>
+							<button class="copy-btn" onclick={copyAnalysisText} title="Копировать анализ" aria-label="Копировать анализ">
+								{#if copyAnalysisSuccess}
+									<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+										<polyline points="20 6 9 17 4 12"/>
+									</svg>
+								{:else}
+									<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+										<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+										<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+									</svg>
+								{/if}
+							</button>
+							<div class="analysis-content">{selectedDetail.analysis_text}</div>
 						</div>
-					</div>
-				{/if}
+					{/if}
 
-				<div class="overlay-actions">
-					<button class="btn btn-primary" onclick={saveChanges} disabled={saving}>
-						{saving ? 'Сохранение...' : 'Сохранить'}
-					</button>
+					{#if analysisPolling}
+						<div class="analysis-section" style="opacity: 0.7;">
+							<span class="field-label">Анализ</span>
+							<div class="analysis-content" style="color: var(--color-muted);">Анализ выполняется, подождите...</div>
+						</div>
+					{/if}
 
-					<button class="btn" onclick={runAnalysis} disabled={analyzing || !selectedDetail?.full_text}>
-						{analyzing ? 'Анализирую...' : '🧠 Анализировать'}
-					</button>
+					<div class="overlay-actions">
+						<button class="btn" onclick={runAnalysis} disabled={analyzing || !selectedDetail?.full_text}>
+							{analyzing ? 'Анализирую...' : 'Анализировать'}
+						</button>
 
-				{#if selectedDetail.share_id}
+					{#if selectedDetail.share_id}
 					<div class="share-info">
 						<input
 							type="text"
 							class="input"
-							value="{`${window.location.origin}/share/${selectedDetail.share_id}`}"
+							value={shareUrl()}
 							readonly
+							aria-label="Ссылка для доступа"
 							style="flex:1; font-size: 0.85rem;"
 						/>
 						<button
 							class="btn"
 							onclick={async () => {
-								if (!selectedDetail) return;
-								await navigator.clipboard.writeText(`${window.location.origin}/share/${selectedDetail.share_id}`);
+								await navigator.clipboard.writeText(shareUrl());
 								showToast('Ссылка скопирована!');
 							}}
 						>
-							📋
+							Копировать
 						</button>
 						<button class="btn" onclick={toggleShare} disabled={sharing}>Удалить ссылку</button>
 					</div>
@@ -567,14 +513,14 @@
 						{#if selectedDetail.share_revoked_at}
 							<span class="share-status share-status-revoked">Ссылка отозвана — недоступна для открытия</span>
 							<button class="btn" onclick={restoreShare} disabled={revoking}>
-								{revoking ? '...' : '↩ Восстановить'}
+								{revoking ? '...' : 'Восстановить'}
 							</button>
 						{:else if !shareIsActive(selectedDetail)}
 							<span class="share-status share-status-revoked">Срок ссылки истёк</span>
 						{:else}
 							<span class="share-status">Ссылка действует ({formatShareExpiry(selectedDetail.share_expires_at)})</span>
 							<button class="btn" onclick={softRevokeShare} disabled={revoking}>
-								{revoking ? '...' : '⏸ Отозвать'}
+								{revoking ? '...' : 'Отозвать'}
 							</button>
 						{/if}
 
@@ -598,38 +544,27 @@
 					</div>
 				{:else}
 						<button class="btn" onclick={toggleShare} disabled={sharing}>
-							{sharing ? '...' : '🔗 Поделиться'}
+							{sharing ? '...' : 'Поделиться'}
 						</button>
 					{/if}
 
 					<button class="btn btn-danger" onclick={deleteTranscription} disabled={deleting}>
-						{deleting ? 'Удаление...' : '🗑 Удалить'}
+						{deleting ? 'Удаление...' : 'Удалить'}
 					</button>
 
-					<button class="btn" onclick={closeDetail}>Закрыть</button>
+					<button class="btn" onclick={() => closeDetail()}>Закрыть</button>
+					</div>
 				</div>
-			</div>
-		</div>
-		{:else}
-			<div
-				class="overlay"
-				role="presentation"
-				onclick={(e) => {
-					if (e.target === e.currentTarget) closeDetail();
-				}}
-				onkeydown={(e) => {
-					if (e.key === 'Escape') closeDetail();
-				}}
-			>
+			{:else}
 				<div class="form-card">
 					<div class="overlay-header">
 						<h2>Загрузка…</h2>
-						<button class="close-btn" onclick={closeDetail}>✕</button>
+						<button class="close-btn" onclick={() => closeDetail(true)} aria-label="Закрыть">✕</button>
 					</div>
 					<div class="empty">Загрузка данных расшифровки…</div>
 				</div>
-			</div>
-		{/if}
+			{/if}
+		</div>
 	{/if}
 
 	{#if toast}
@@ -822,36 +757,6 @@
 		padding: 0.25rem;
 	}
 
-	.field {
-		display: flex;
-		flex-direction: column;
-		gap: 0.25rem;
-	}
-
-	.field label {
-		font-size: 0.8125rem;
-		color: var(--color-muted);
-		font-weight: 500;
-	}
-
-	/* Segments */
-	.segments-section {
-		margin-top: 0.5rem;
-	}
-
-	.segments-section h4 {
-		margin: 0 0 0.5rem;
-		font-size: 0.875rem;
-	}
-
-	.segments-list {
-		max-height: 15rem;
-		overflow-y: auto;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-sm);
-		padding: 0.5rem;
-	}
-
 	/* Analysis */
 	.analysis-section {
 		margin-top: 0.5rem;
@@ -896,37 +801,6 @@
 		line-height: 1.6;
 	}
 
-	.segment {
-		display: flex;
-		gap: 0.5rem;
-		padding: 0.25rem 0;
-		font-size: 0.8125rem;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.segment:last-child {
-		border-bottom: none;
-	}
-
-	.seg-time {
-		color: var(--color-muted);
-		min-width: 3.5rem;
-		font-family: monospace;
-	}
-
-	.seg-speaker {
-		background: var(--color-bg);
-		border: 1px solid var(--color-border);
-		padding: 0 0.375rem;
-		border-radius: var(--radius-sm);
-		font-size: 0.75rem;
-		white-space: nowrap;
-	}
-
-	.seg-text {
-		flex: 1;
-	}
-
 	/* Actions */
 	.overlay-actions {
 		display: flex;
@@ -957,7 +831,7 @@
 	}
 
 	.share-status-revoked {
-		color: #dc3545;
+		color: var(--color-error-text);
 	}
 
 	.expiry-label {
@@ -977,13 +851,13 @@
 	}
 
 	.btn-danger {
-		background: #dc3545;
+		background: var(--color-error-text);
 		color: white;
-		border-color: #dc3545;
+		border-color: var(--color-error-text);
 	}
 
 	.btn-danger:hover:not(:disabled) {
-		background: #c82333;
+		background: color-mix(in srgb, var(--color-error-text) 85%, black);
 	}
 
 	/* Toast */

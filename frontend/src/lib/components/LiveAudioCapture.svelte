@@ -7,8 +7,10 @@
 		mode = 'legacy',
 		maxPacketSamples = 1600,
 		paused = false,
+		elapsedSeconds = 0,
 		onstart,
 		onstop,
+		onrecordingchange,
 		onchunk,
 		onpacket
 	}: {
@@ -17,8 +19,10 @@
 		maxPacketSamples?: number;
 		/** Server barrier is active (v2): the indicator shows the paused state. */
 		paused?: boolean;
+		elapsedSeconds?: number;
 		onstart?: () => void | Promise<void>;
 		onstop?: (complete: boolean) => void;
+		onrecordingchange?: (recording: boolean) => void;
 		onchunk?: (audio: ArrayBuffer, source: 'mic' | 'tab') => void;
 		onpacket?: (source: LiveSourceName, samples: Int16Array) => void;
 	} = $props();
@@ -27,7 +31,6 @@
 	let tabAudioEnabled = $state(false);
 
 	let recording = $state(false);
-	let seconds = $state(0);
 	let status = $state<'idle' | 'recording' | 'error'>('idle');
 	let errorMessage = $state('');
 
@@ -35,7 +38,6 @@
 	let tabStream: MediaStream | null = null;
 	let micRecorder: MediaRecorder | null = null;
 	let tabRecorder: MediaRecorder | null = null;
-	let timerInterval: ReturnType<typeof setInterval> | null = null;
 	let micSendTimer: ReturnType<typeof setInterval> | null = null;
 	let tabSendTimer: ReturnType<typeof setInterval> | null = null;
 	let selectedMicId = $state("");
@@ -236,11 +238,8 @@
 
 			recording = true;
 			status = 'recording';
-			seconds = 0;
-			timerInterval = setInterval(() => {
-				seconds++;
-			}, 1000);
 			onstart?.();
+			onrecordingchange?.(true);
 		} catch (err: unknown) {
 			cleanupStreams();
 			status = 'error';
@@ -311,10 +310,7 @@
 
 			recording = true;
 			status = 'recording';
-			seconds = 0;
-			timerInterval = setInterval(() => {
-				seconds++;
-			}, 1000);
+			onrecordingchange?.(true);
 		} catch (err: unknown) {
 			micStream?.getTracks().forEach((t) => t.stop());
 			tabStream?.getTracks().forEach((t) => t.stop());
@@ -353,13 +349,9 @@
 			}
 			capture.halt();
 		}
-		if (timerInterval) {
-			clearInterval(timerInterval);
-			timerInterval = null;
-		}
-		seconds = 0;
 		recording = false;
 		status = 'idle';
+		onrecordingchange?.(false);
 		const result = complete;
 		tailIncomplete = false;
 		onstop?.(result);
@@ -389,14 +381,9 @@
 		}
 		cleanupStreams();
 
-		if (timerInterval) {
-			clearInterval(timerInterval);
-			timerInterval = null;
-		}
-		seconds = 0;
-
 		recording = false;
 		status = 'idle';
+		onrecordingchange?.(false);
 		onstop?.(true);
 	}
 </script>
@@ -415,7 +402,7 @@
 	{:else}
 		<div class="recording-indicator" class:paused>
 			<span class="pulse-dot"></span>
-			<span class="timer">{formatDuration(seconds)}</span>
+			<span class="timer">{formatDuration(elapsedSeconds)}</span>
 			<button class="btn-stop" onclick={stopRecording} type="button" disabled={draining}>
 				<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
 					<rect x="6" y="6" width="12" height="12" rx="1" />
