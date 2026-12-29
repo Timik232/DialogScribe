@@ -157,6 +157,22 @@ class TranscriptVersion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
+class SavedTranscriptionTag(Base):
+    """Private label; ownership follows the saved transcription."""
+
+    __tablename__ = "saved_transcription_tags"
+    __table_args__ = (
+        UniqueConstraint("transcription_id", "label_key", name="uq_saved_transcription_tag"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    transcription_id: Mapped[str] = mapped_column(
+        ForeignKey("saved_transcriptions.id", ondelete="CASCADE"), nullable=False,
+    )
+    label: Mapped[str] = mapped_column(String(40), nullable=False)
+    # Unicode casefolding may expand a character to several code points.
+    label_key: Mapped[str] = mapped_column(Text, nullable=False)
+
 
 class TranscriptionCheckpoint(Base):
     """Private plan (-1) and acknowledged ASR pieces (0..n-1)."""
