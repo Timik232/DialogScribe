@@ -68,6 +68,20 @@ def library(tmp_path, monkeypatch):
         asyncio.run(engine.dispose())
 
 
+def test_library_model_is_validated_and_scoped_to_one_question(library, monkeypatch):
+    c, llm = library
+    monkeypatch.setattr(analysis, "get_available_models", lambda: ["local", "alternative"])
+    question = {"question": "Бюджет Ориона?"}
+    for model in ("unknown", ""):
+        assert c.post(CHAT, json={**question, "model": model}).status_code == 400
+    llm.call.assert_not_called()
+    assert c.post(CHAT, json={**question, "model": "alternative"}).status_code == 200
+    assert llm.call.call_args.kwargs["model_override"] == "alternative"
+    assert c.post(CHAT, json=question).status_code == 200
+    assert llm.call.call_args.kwargs.get("model_override") is None
+    llm.update_config.assert_not_called()
+
+
 def test_searches_past_first_page_with_real_citation(library):
     c, llm = library
     response = c.post(CHAT, json={"question": "Когда согласовали бюджет Ориона?"})

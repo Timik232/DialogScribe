@@ -177,7 +177,10 @@ async def retrieve(
     return count, passages
 
 
-def ask(client, question: str, history: list[dict[str, str]], passages: list[Passage], count: int) -> dict:
+def ask(
+    client, question: str, history: list[dict[str, str]], passages: list[Passage], count: int,
+    *, model: str | None = None,
+) -> dict:
     sources = [
         {"number": number, "transcription_id": p.meeting_id, "title": p.title,
          "created_at": p.created_at.isoformat() + "Z", "excerpt": p.excerpt,
@@ -189,7 +192,7 @@ def ask(client, question: str, history: list[dict[str, str]], passages: list[Pas
         {"question": question, "history": history, "meeting_count": count, "sources": evidence},
         ensure_ascii=False,
     )
-    answer = client.call(_PROMPT, prompt, max_tokens=3000, require_complete=True).strip()
+    answer = client.call(_PROMPT, prompt, max_tokens=3000, model_override=model, require_complete=True).strip()
     references = _REFERENCE.findall(answer)
     if (answer == "НЕТ_ДАННЫХ" or not references
             or any(len(n) > 2 or not 1 <= int(n) <= len(sources) for n in references)):
