@@ -30,6 +30,9 @@ _PRONOUNS: Final = frozenset("я мы ты вы он она они".split())
 _CLAUSE_START: Final = frozenset(
     "а но зато однако чтобы что когда если ведь хотя который которая которые потому поскольку".split()
 )
+_PARENTHESIS_OR_LIST: Final = re.compile(
+    r"(?:как\s+(?:и|мы|вы|я|он|она|они)\b|\w+\s+(?:и|или|либо)\s+\w+)", re.I
+)
 _LETTER_NAMES: Final = re.compile(r"(?:букв\w*|литер\w*|символ\w*|звук\w*|гласн\w*|фонем\w*)", re.I)
 
 
@@ -139,7 +142,9 @@ def filler_edits(text: str, dictionary_ranges: list[tuple[int, int]]) -> Iterato
         replacement = ""
         if left and right and left not in _OPEN + "\r\n" and right not in _TERMINAL + ",;:" + _CLOSE + "\r\n":
             following = _WORD.match(text, gap.stop)
-            needs_comma = gap.left_comma and not gap.right_comma or (
+            needs_comma = (gap.left_comma and not gap.right_comma) or (
+                gap.left_comma and _PARENTHESIS_OR_LIST.match(text, gap.stop) is not None
+            ) or (
                 following is not None and (
                     following[0].casefold() in _CLAUSE_START
                     or (
