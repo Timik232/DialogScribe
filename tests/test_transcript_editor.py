@@ -151,7 +151,7 @@ def test_live_processing_preserves_markers_before_and_after_restore(editor):
     raw = "Э-э, обсудим кубер нетис."
     submitted = {"full_text": raw, "duration": 5, "highlights": MARKS, "segments": [dict(TURNS[0], text=raw)]}
     saved = c.post(ROOT, json=submitted).json()
-    assert saved["full_text"] == "обсудим Kubernetes."
+    assert saved["full_text"] == "Обсудим Kubernetes."
     assert saved["segments_json"][0]["text"] == saved["full_text"]
     path = ROOT + "/" + saved["id"]
     original = c.get(path + "/versions/0").json()

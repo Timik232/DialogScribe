@@ -141,8 +141,8 @@ def test_filler_cleanup_preserves_semantic_words_and_timing():
     ]
     options = TranscriptOptions(clean_fillers=True)
     text, segments = process_transcript(" ".join(s["text"] for s in raw), raw, options)
-    assert segments == [{**raw[0], "text": "пошли!"}, raw[2]]
-    assert text == "пошли! Вот это важно."
+    assert segments == [{**raw[0], "text": "Пошли!"}, raw[2]]
+    assert text == "Пошли! Вот это важно."
     assert process_transcript(raw[1]["text"], [raw[1]], options) == (raw[1]["text"], [raw[1]])
 
 
@@ -172,9 +172,9 @@ def test_detachable_fillers_preserve_meaning_and_speaker_prefixes():
     )
     text, segments = process_transcript(full_text, raw, options)
     assert text == (
-        "Яндыкс: идём по короче пути.\n"
-        "Боб: Как бы нам, поменять тип данных?\n"
-        "Яндыкс: поля типа данных, готовы."
+        "Яндыкс: Идём по короче пути.\n"
+        "Боб: Как бы нам поменять тип данных?\n"
+        "Яндыкс: Поля типа данных готовы."
     )
     assert [segment["start"] for segment in segments] == [0, 3, 5]
 
