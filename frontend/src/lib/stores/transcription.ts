@@ -16,6 +16,7 @@ export interface TranscriptionResult {
 	speaker_names?: Record<string, string>;
 	/** True when the only segment is the synthetic whole-recording 0..duration placeholder (plain STT). Absent on legacy payloads. */
 	synthetic_whole_file?: boolean;
+	warning?: string | null;
 }
 
 interface VersionedPayload {

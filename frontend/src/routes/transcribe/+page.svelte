@@ -1,7 +1,7 @@
 <script lang="ts">
 	import AudioUploader from '$lib/components/AudioUploader.svelte';
 	import AsrProviderSelect from '$lib/components/AsrProviderSelect.svelte';
-	import { fetchApi, fetchApiBlob } from '$lib/services/api';
+	import { ApiError, fetchApi, fetchApiBlob } from '$lib/services/api';
 	import { downloadBlob } from '$lib/services/downloads';
 	import { DIARIZATION_MODES, diarizationHint } from '$lib/services/diarizationModes';
 	import { JobPoller, stageLabel, type JobStatus } from '$lib/services/jobs';
@@ -48,14 +48,35 @@
 	let activeJobId: string | null = $state(null);
 	let jobStage = $state('');
 	let jobProgress = $state(0);
+	let currentJob: JobStatus | null = $state(null);
+	let retrying = $state(false);
+	let pollError = $state(false);
 	let poller: JobPoller | null = null;
+	let mounted = false;
+	let shouldNotify = false;
+	let replaceStoredResult = false;
+	let originalResult: TranscriptionResult | null = null;
+	let originalStoredValue: string | null = null;
+	const ACTIVE_JOB_KEY = 'ds.transcription.jobId';
+	const TRANSCRIPTION_KEY = 'dialogscribe_transcription';
+	const MODE_LABELS = {
+		none: 'Без диаризации',
+		segments: 'Сегментация',
+		hybrid: 'Гибридная',
+		pyannote: 'Pyannote'
+	};
 
 	onMount(() => {
+		mounted = true;
 		if (result === null) {
 			const stored = get(transcriptionStore);
 			if (stored) result = stored;
 		}
-		resumeActiveJobs();
+		void resumeActiveJobs();
+		return () => {
+			mounted = false;
+			stopPolling();
+		};
 	});
 
 	function speakerColor(speaker: string | undefined): string {
@@ -141,8 +162,17 @@
 	});
 
 	function handleJobUpdate(job: JobStatus): void {
+		currentJob = job;
+		pollError = false;
 		jobStage = stageLabel(job.stage);
 		jobProgress = job.progress ?? 0;
+		if (job.status === 'queued' || job.status === 'processing') {
+			shouldNotify = true;
+			activeJobId = job.id;
+			loading = true;
+			result = null;
+			error = '';
+		}
 		if (job.status === 'completed' && job.result) {
 			const r = job.result;
 			result = {
@@ -150,21 +180,38 @@
 				segments: r.segments ?? [],
 				duration: r.duration ?? 0,
 				language: r.language ?? 'ru',
-				synthetic_whole_file: r.synthetic_whole_file
+				synthetic_whole_file: r.synthetic_whole_file,
+				warning: job.warning
 			};
-			transcriptionStore.set(result);
-			notifyJobFinished('completed', job.filename ?? undefined);
+			activeTab = result.segments.length ? 'segments' : 'text';
+			try {
+				if ((replaceStoredResult || originalResult === null) &&
+					get(transcriptionStore) === originalResult &&
+					localStorage.getItem(TRANSCRIPTION_KEY) === originalStoredValue) {
+					transcriptionStore.set(result);
+				}
+			} catch {
+				// Keep the result visible even when browser storage is unavailable.
+			}
+			if (shouldNotify) notifyJobFinished('completed', job.filename ?? undefined);
+			forgetJob(job.id);
 			activeJobId = null;
 			loading = false;
 			saved = true;
 		} else if (job.status === 'failed') {
+			result = null;
 			error = job.error || 'Ошибка обработки';
 			activeJobId = null;
 			loading = false;
-			notifyJobFinished('failed', job.error || undefined);
+			if (shouldNotify) notifyJobFinished('failed', job.error || undefined);
+			if (!job.retryable) forgetJob(job.id);
 		} else if (job.status === 'cancelled') {
+			forgetJob(job.id);
 			activeJobId = null;
 			loading = false;
+		}
+		if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+			shouldNotify = false;
 		}
 	}
 
@@ -174,18 +221,63 @@
 	}
 
 	async function resumeActiveJobs(): Promise<void> {
-		// After a reload/screen-off the page picks up any still-running jobs.
+		loading = true;
+		captureStoredResult();
 		try {
+			let remembered: string | null = null;
+			try {
+				remembered = localStorage.getItem(ACTIVE_JOB_KEY);
+			} catch {
+				// Fall back to the server's active-job list.
+			}
+			if (remembered) {
+				activeJobId = remembered;
+				result = null;
+				startPolling(remembered);
+				return;
+			}
 			const jobs = await fetchApi<JobStatus[]>('GET', '/api/jobs?active_only=true');
+			if (!mounted) return;
 			const active = (jobs ?? []).find((j) => !['completed', 'failed', 'cancelled'].includes(j.status));
 			if (active) {
 				activeJobId = active.id;
-				loading = true;
 				error = '';
+				rememberJob(active.id);
+				handleJobUpdate(active);
 				startPolling(active.id);
+			} else {
+				loading = false;
 			}
 		} catch {
-			/* not authenticated or API unavailable — nothing to resume */
+			if (mounted) {
+				loading = false;
+				error = 'Не удалось восстановить состояние задания. Обновите страницу.';
+			}
+		}
+	}
+
+	function rememberJob(jobId: string): void {
+		try {
+			localStorage.setItem(ACTIVE_JOB_KEY, jobId);
+		} catch {
+			// Active jobs can still be recovered from the server list.
+		}
+	}
+
+	function forgetJob(jobId: string): void {
+		try {
+			if (localStorage.getItem(ACTIVE_JOB_KEY) === jobId) localStorage.removeItem(ACTIVE_JOB_KEY);
+		} catch {
+			// Storage may be unavailable.
+		}
+	}
+
+	function captureStoredResult(): void {
+		originalResult = get(transcriptionStore);
+		try {
+			originalStoredValue = localStorage.getItem(TRANSCRIPTION_KEY);
+		} catch {
+			originalStoredValue = null;
 		}
 	}
 
@@ -194,16 +286,29 @@
 		poller = new JobPoller(jobId, {
 			intervalMs: 2500,
 			onUpdate: handleJobUpdate,
-			onError: () => undefined
+			onError: (err) => {
+				if (err instanceof ApiError && err.status === 404) {
+					stopPolling();
+					activeJobId = null;
+					loading = false;
+					error = 'Задание не найдено. Запустите обработку заново.';
+					forgetJob(jobId);
+				} else {
+					pollError = true;
+				}
+			}
 		});
 		poller.start();
 	}
 
 	async function transcribe(): Promise<void> {
 		if (!selectedFile) return;
+		captureStoredResult();
+		replaceStoredResult = true;
 		loading = true;
 		error = '';
 		result = null;
+		currentJob = null;
 		saved = false;
 		jobStage = 'Загрузка файла';
 		jobProgress = 0;
@@ -221,10 +326,31 @@
 
 			const job = await fetchApi<JobStatus>('POST', '/api/jobs', { body: formData });
 			activeJobId = job.id;
-			startPolling(job.id);
+			rememberJob(job.id);
+			handleJobUpdate(job);
+			if (job.status === 'queued' || job.status === 'processing') startPolling(job.id);
 		} catch (e: any) {
 			error = e?.message || 'Ошибка отправки файла';
 			loading = false;
+		}
+	}
+
+	async function retryJob(): Promise<void> {
+		if (!currentJob || currentJob.status !== 'failed' || !currentJob.retryable || retrying) return;
+		const jobId = currentJob.id;
+		retrying = true;
+		error = '';
+		try {
+			const job = await fetchApi<JobStatus>('POST', `/api/jobs/${jobId}/retry`);
+			if (!mounted) return;
+			rememberJob(job.id);
+			resetJobNotification();
+			handleJobUpdate(job);
+			if (job.status === 'queued' || job.status === 'processing') startPolling(job.id);
+		} catch (e) {
+			error = e instanceof Error ? e.message : 'Не удалось повторить обработку';
+		} finally {
+			retrying = false;
 		}
 	}
 
@@ -245,6 +371,8 @@
 		speakerNames = {};
 		activeTab = 'segments';
 		transcriptionStore.clear();
+		if (currentJob) forgetJob(currentJob.id);
+		currentJob = null;
 	}
 
 	function startSpeakerEdit(speaker: string): void {
@@ -421,16 +549,42 @@
 		</button>
 
 		{#if loading && activeJobId}
+			{#if currentJob}
+				<div class="job-details" role="status">
+					{#if currentJob.parts_done != null && currentJob.parts_total != null}
+						<span>Обработано частей: {currentJob.parts_done} из {currentJob.parts_total}</span>
+					{/if}
+					{#if currentJob.speaker_count != null}
+						<span>Спикеров: {currentJob.speaker_count}</span>
+					{/if}
+					{#if currentJob.effective_mode}
+						<span>Режим: {MODE_LABELS[currentJob.effective_mode]}</span>
+					{/if}
+				</div>
+			{/if}
 			<div class="job-note">
 				Обработка идёт на сервере — можно закрыть страницу или погасить экран,
 				результат появится в <a href="/transcriptions">истории</a>.
 				<button class="btn btn-link" onclick={cancelActiveJob}>Отменить</button>
 			</div>
 		{/if}
+		{#if pollError}
+			<div class="job-note" role="status">Нет связи с сервером. Повторяем запрос состояния.</div>
+		{/if}
 	</section>
 
+	{#if currentJob?.warning || result?.warning}
+		<div class="job-warning" role="status">{currentJob?.warning || result?.warning}</div>
+	{/if}
 	{#if error}
-		<div class="error-banner">{error}</div>
+		<div class="error-banner" role="alert">
+			{error}
+			{#if currentJob?.status === 'failed' && currentJob.retryable}
+				<button class="btn btn-secondary" onclick={retryJob} disabled={retrying}>
+					{retrying ? 'Повторяем…' : 'Повторить обработку'}
+				</button>
+			{/if}
+		</div>
 	{/if}
 
 	{#if result}
@@ -657,6 +811,24 @@
 		align-items: center;
 		gap: 0.5rem;
 		flex-wrap: wrap;
+	}
+
+	.job-details {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-2) var(--space-3);
+		font-size: var(--text-small);
+		color: var(--color-text);
+	}
+
+	.job-warning {
+		margin-bottom: var(--space-3);
+		padding: var(--space-3);
+		background: var(--color-card);
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-sm);
+		color: var(--color-text);
+		font-size: var(--text-small);
 	}
 
 	.job-note a {
