@@ -17,6 +17,12 @@ export interface JobStatus {
 	created_at?: string | null;
 	finished_at?: string | null;
 	error?: string | null;
+	parts_done?: number | null;
+	parts_total?: number | null;
+	speaker_count?: number | null;
+	effective_mode?: "none" | "segments" | "hybrid" | "pyannote";
+	warning?: string | null;
+	retryable?: boolean;
 	saved_transcription_id?: string | null;
 	result?: {
 		text: string;
@@ -150,10 +156,15 @@ const REQUEST_TIMEOUT_MS = 30_000;
 
 export const STAGE_LABELS: Record<string, string> = {
 	upload: "Загрузка файла",
+	queued: "В очереди",
+	preparing: "Подготовка",
+	diarizing: "Разделение спикеров",
 	transcribing: "Транскрибация",
+	retrying: "Повторная обработка",
 	saving: "Сохранение результата",
 	done: "Готово",
 	error: "Ошибка",
+	asr_error: "Ошибка распознавания",
 	cancelled: "Отменено",
 };
 

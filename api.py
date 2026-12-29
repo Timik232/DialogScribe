@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from gigaam_transcriber import GigaAMTranscriber
 from gigaam_transcriber.auth import bootstrap_admin
 from gigaam_transcriber.database import async_session_factory
+from gigaam_transcriber.jobs import recover_stale_jobs, run_job_cleanup, shutdown_jobs
 from gigaam_transcriber.rate_limit import ip_rate_limit
 from gigaam_transcriber.settings import is_development
 from gigaam_transcriber.utils import setup_logging
@@ -59,15 +60,6 @@ async def lifespan(app: FastAPI):
     if swept:
         logger.info("Startup sweep removed %d stale upload temp files", swept)
 
-    # Fail jobs orphaned by the previous process so their owners see a
-    # terminal state instead of an eternal "processing".
-    from gigaam_transcriber.jobs import recover_stale_jobs
-
-    try:
-        await recover_stale_jobs()
-    except Exception:
-        logger.exception("Job recovery sweep failed")
-
     # Bootstrap admin user from ADMIN_EMAIL / ADMIN_PASSWORD env vars
     async with async_session_factory() as db:
         try:
@@ -75,9 +67,22 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.exception("Failed to bootstrap admin user")
 
-    yield
-    transcriber.cleanup()
-    logger.info("DialogScribe API shutting down — transcriber cleaned up")
+    try:
+        await recover_stale_jobs(transcriber)
+    except Exception:
+        logger.exception("Job recovery sweep failed")
+    cleanup_task = asyncio.create_task(run_job_cleanup(), name="transcription-job-cleanup")
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            with suppress(asyncio.CancelledError):
+                await cleanup_task
+            await shutdown_jobs()
+        finally:
+            transcriber.cleanup()
+            logger.info("DialogScribe API shutting down — transcriber cleaned up")
 
 
 app = FastAPI(

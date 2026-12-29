@@ -3,6 +3,13 @@ import { authStore } from "$lib/stores/auth";
 
 type FetchOptions = RequestInit & { skipAuthRedirect?: boolean };
 
+export class ApiError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message);
+		this.name = "ApiError";
+	}
+}
+
 function getAccessToken(): string {
 	let token = "";
 	authStore.subscribe((s) => (token = s.accessToken))();
@@ -52,12 +59,12 @@ function extractApiError(status: number, text: string): Error {
 	try {
 		const detail = JSON.parse(text)?.detail?.error;
 		if (detail?.message) {
-			return new Error(detail.message);
+			return new ApiError(status, detail.message);
 		}
 	} catch {
-		return new Error(`API error ${status}: ${text}`);
+		return new ApiError(status, `API error ${status}: ${text}`);
 	}
-	return new Error(`API error ${status}: ${text}`);
+	return new ApiError(status, `API error ${status}: ${text}`);
 }
 
 export async function fetchApi<T = unknown>(

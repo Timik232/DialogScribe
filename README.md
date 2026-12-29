@@ -47,6 +47,19 @@
 - NVIDIA GPU + [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
 - HuggingFace токен с доступом к моделям pyannote
 
+### Восстановление файловой транскрипции
+
+Страница `/transcribe` показывает этап, число сохранённых частей ASR и число
+спикеров после разметки. Страницу можно закрыть: при возвращении опрос
+возобновляется. После ошибки ASR кнопка «Повторить обработку» доступна
+в течение 24 часов с момента отказа. Загружать аудио повторно не нужно.
+При смене режима разметки появляется предупреждение.
+
+Для `/api/jobs` нужны миграция `014_job_checkpoints`, постоянный каталог
+`JOB_STORE_DIR` (по умолчанию `data/jobs`) и **один процесс API**.
+Порядок восстановления, хранение аудио и ограничения:
+[диаризация и устойчивость транскрипции](docs/design/diarization-reliability.md).
+
 ### Настройка HuggingFace (для диаризации)
 
 1. Создайте токен на [HuggingFace](https://huggingface.co/settings/tokens) (права "Read")

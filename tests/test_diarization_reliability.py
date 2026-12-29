@@ -9,7 +9,9 @@
 """
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from gigaam_transcriber.asr_provider import get_asr_provider
@@ -18,6 +20,45 @@ from gigaam_transcriber.litellm_client import LiteLLMASRClient
 
 
 class TestLiteLLMRetries:
+    @pytest.mark.parametrize(("status", "retries", "calls"), [(502, 1, 3), (502, 0, 1), (403, 1, 1)])
+    def test_segment_failure_is_bounded(self, monkeypatch, status, retries, calls):
+        client = LiteLLMASRClient(max_retries=retries)
+        post = AsyncMock(return_value=self._status_response(status))
+        monkeypatch.setattr(client._client, "post", post)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        with pytest.raises(ASRError, match=f"HTTP {status}"):
+            asyncio.run(client.transcribe_segments("tests/fixtures/vad_speech_4s.wav", [(0, 1)]))
+        assert post.await_count == calls
+
+    @pytest.mark.parametrize("body", ["<html>", "{}", "null", '{"text":42}'])
+    def test_invalid_success_does_not_drop_speech(self, body, monkeypatch):
+        client = LiteLLMASRClient(max_retries=1)
+        req = httpx.Request("POST", "http://x")
+        post = AsyncMock(side_effect=[
+            httpx.Response(200, request=req, text=body),
+            httpx.Response(200, request=req, json={"text": "речь"}),
+        ])
+        monkeypatch.setattr(client._client, "post", post)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        assert asyncio.run(client.transcribe_raw(b"audio", "a.wav")) == "речь"
+        assert post.await_count == 2
+
+    def test_segment_recovers_after_gateway_outage(self, monkeypatch):
+        client = LiteLLMASRClient(max_retries=1)
+        req = httpx.Request("POST", "http://x")
+        first = httpx.Response(200, request=req, json={"text": "один"})
+        second = httpx.Response(200, request=req, json={"text": "два"})
+        post = AsyncMock(side_effect=[
+            first, self._status_response(502), self._status_response(502), second,
+        ])
+        monkeypatch.setattr(client._client, "post", post)
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        turns = [(0, 1, "A"), (1, 3, "B")]
+        result = asyncio.run(client.transcribe_segments("tests/fixtures/vad_speech_4s.wav", turns))
+        assert [(s.text, s.speaker) for s in result] == [("один", "A"), ("два", "B")]
+        chunks = [call.kwargs["files"]["file"][1] for call in post.await_args_list]
+        assert chunks[0] != chunks[1] == chunks[2] == chunks[3]
+
     def _status_response(self, status: int):
         import httpx
 
@@ -88,6 +129,29 @@ class TestLiteLLMRetries:
             asyncio.run(client.transcribe_raw(b"audio", "a.wav"))
 
         assert len(attempts) == 1
+
+
+def test_pyannote_auto_recovers_on_cpu(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from gigaam_transcriber import diarization as dz
+
+    monkeypatch.setattr(dz, "_model_cache", dz._DiarizationModelCache())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.delenv("DIARIZATION_FP16", raising=False)
+    gpu = Mock(side_effect=torch.cuda.OutOfMemoryError("CUDA out of memory"))
+    cpu = Mock()
+    cpu.return_value.itertracks.return_value = [(Mock(start=0, end=1), None, "A")]
+    monkeypatch.setattr(dz.DiarizationManager, "_load_pipeline",
+                        lambda self: gpu if self.device == "cuda" else cpu)
+    manager = dz.DiarizationManager(device="auto")
+    result = manager.diarize("audio.wav", num_speakers=2)
+    assert [s.speaker for s in result] == ["Спикер №1"]
+    cpu.assert_called_once_with("audio.wav", num_speakers=2)
+    assert manager.device == "cuda"
+    gpu.side_effect = RuntimeError("unrelated")
+    with pytest.raises(dz.DiarizationError, match="unrelated"):
+        manager.diarize("audio.wav")
+    assert cpu.call_count == 1
 
 
 class TestAdaptiveSilenceThreshold:

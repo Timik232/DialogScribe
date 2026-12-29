@@ -8,13 +8,16 @@ import io
 import logging
 import os
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from .asr_provider import ASRProviderBase
 from .data_models import TranscriptionResult, TranscriptionSegment
 from .exceptions import ASRError
+
+if TYPE_CHECKING:
+    from .checkpoints import JobCheckpoint
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +113,9 @@ class LiteLLMASRClient(ASRProviderBase):
         self,
         files: dict[str, tuple[str, bytes, str]],
         data: dict[str, Any],
+        *,
+        retry: bool = True,
+        checkpoint: JobCheckpoint | None = None,
     ) -> str:
         self._ensure_open()
         client = self._current_client()
@@ -119,8 +125,10 @@ class LiteLLMASRClient(ASRProviderBase):
 
         url = f"{self._base_url}/v1/audio/transcriptions"
 
-        max_retries = self._max_retries
+        max_retries = self._max_retries if retry else 0
         for attempt in range(max_retries + 1):
+            if attempt and checkpoint is not None:
+                await checkpoint.retrying()
             try:
                 response = await client.post(
                     url, headers=headers, files=files, data=data,
@@ -151,7 +159,7 @@ class LiteLLMASRClient(ASRProviderBase):
                     await asyncio.sleep(backoff)
                     continue
                 raise ASRError(
-                    f"LiteLLM HTTP {exc.response.status_code}: {exc.response.text}",
+                    f"LiteLLM HTTP {exc.response.status_code}",
                     cause=exc,
                 ) from exc
             except httpx.RequestError as exc:
@@ -167,8 +175,16 @@ class LiteLLMASRClient(ASRProviderBase):
                 await asyncio.sleep(backoff)
                 continue
 
-            payload = response.json()
-            return payload.get("text", "") or ""
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and isinstance(payload.get("text"), str):
+                return payload["text"]
+            if attempt == max_retries:
+                raise ASRError("LiteLLM ASR: некорректный ответ, ожидалось строковое поле text")
+            logger.warning("LiteLLM ASR: некорректный ответ, повтор %d/%d", attempt + 1, max_retries)
+            await asyncio.sleep(min(2.0 ** attempt, 10.0))
 
         raise ASRError("LiteLLM ASR: exhausted retries")
 
@@ -178,6 +194,8 @@ class LiteLLMASRClient(ASRProviderBase):
         language: str | None = None,
         diarization: bool = True,
         denoise: bool = False,
+        *,
+        checkpoint: JobCheckpoint | None = None,
     ) -> str:
         self._ensure_open()
         with open(audio_path, "rb") as f:
@@ -189,6 +207,8 @@ class LiteLLMASRClient(ASRProviderBase):
         if language:
             data["language"] = language
 
+        if checkpoint is not None:
+            return await self._post_transcription(files, data, checkpoint=checkpoint)
         return await self._post_transcription(files, data)
 
     async def transcribe_raw(
@@ -211,6 +231,8 @@ class LiteLLMASRClient(ASRProviderBase):
         audio_path: str,
         segments: list[Any],
         language: str | None = None,
+        *,
+        checkpoint: JobCheckpoint | None = None,
     ) -> list[TranscriptionSegment]:
         self._ensure_open()
         sf = importlib.import_module("soundfile")
@@ -220,7 +242,8 @@ class LiteLLMASRClient(ASRProviderBase):
             audio = audio.mean(axis=1)
 
         results: list[TranscriptionSegment] = []
-        for seg in segments:
+        recovery_available = self._max_retries > 0
+        for index, seg in enumerate(segments):
             if isinstance(seg, dict):
                 start = float(seg.get("start", 0.0))
                 end = float(seg.get("end", 0.0))
@@ -232,8 +255,13 @@ class LiteLLMASRClient(ASRProviderBase):
             else:
                 raise ValueError(f"Invalid segment format: {seg!r}")
 
+            if checkpoint is not None and index in checkpoint.texts:
+                results.append(TranscriptionSegment(checkpoint.texts[index], start, end, speaker))
+                continue
             segment_audio = audio[int(start * sr):int(end * sr)]
             if getattr(segment_audio, "size", 0) == 0:
+                if checkpoint is not None:
+                    await checkpoint.record(index, "")
                 results.append(
                     TranscriptionSegment(text="", start=start, end=end, speaker=speaker),
                 )
@@ -246,7 +274,33 @@ class LiteLLMASRClient(ASRProviderBase):
             if language:
                 data["language"] = language
 
-            text = await self._post_transcription(files, data)
+            if checkpoint is not None:
+                await checkpoint.before_request()
+            try:
+                text = await self._post_transcription(
+                    files, data, **({"checkpoint": checkpoint} if checkpoint is not None else {}),
+                )
+            except ASRError as exc:
+                cause = exc.cause
+                gateway_failure = (
+                    isinstance(cause, httpx.HTTPStatusError)
+                    and cause.response.status_code in (502, 503, 504)
+                )
+                if not recovery_available or not (
+                    gateway_failure or isinstance(cause, httpx.ConnectError)
+                ):
+                    raise
+                # One grace period per recording, not another retry loop per turn.
+                recovery_available = False
+                logger.warning("ASR недоступен на %.2f–%.2f с, последний повтор через 15 с", start, end)
+                if checkpoint is not None:
+                    await checkpoint.retrying()
+                await asyncio.sleep(15)
+                if checkpoint is not None:
+                    await checkpoint.before_request()
+                text = await self._post_transcription(files, data, retry=False)
+            if checkpoint is not None:
+                await checkpoint.record(index, text)
             results.append(
                 TranscriptionSegment(text=text, start=start, end=end, speaker=speaker),
             )
