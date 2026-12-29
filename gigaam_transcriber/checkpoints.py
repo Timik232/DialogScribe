@@ -50,7 +50,10 @@ class JobCheckpoint:
         if self.plan is None:
             self.stage("preparing", 0.05)
 
-    def _transition(self, stage: str, progress: float):
+    def _transition(self, stage: str, progress: float | None):
+        fields: dict[str, Any] = {"stage": stage}
+        if progress is not None:
+            fields.update(progress=progress, result=self.public.copy())
         return (
             update(TranscriptionJob)
             .where(
@@ -58,11 +61,11 @@ class JobCheckpoint:
                 TranscriptionJob.status == "processing",
                 TranscriptionJob.stage != "saving",
             )
-            .values(stage=stage, progress=progress, result=self.public.copy())
+            .values(**fields)
             .returning(TranscriptionJob.id)
         )
 
-    async def _publish(self, stage: str, progress: float) -> None:
+    async def _publish(self, stage: str, progress: float | None) -> None:
         async with async_session_factory() as db:
             if await db.scalar(self._transition(stage, progress)) is None:
                 raise asyncio.CancelledError
@@ -114,5 +117,6 @@ class JobCheckpoint:
         await asyncio.wrap_future(future)
 
     async def retrying(self) -> None:
-        future = asyncio.run_coroutine_threadsafe(self._publish("retrying", self._progress()), self.loop)
+        # Another chunk may already have committed a newer count and percentage.
+        future = asyncio.run_coroutine_threadsafe(self._publish("retrying", None), self.loop)
         await asyncio.wrap_future(future)

@@ -87,6 +87,20 @@ async def test_orphan_sweep_respects_age_ownership_and_symlinks(running_job, tmp
 
 
 @pytest.mark.asyncio
+async def test_retry_stage_cannot_overwrite_committed_progress(running_job):
+    from gigaam_transcriber.checkpoints import JobCheckpoint
+
+    cp = JobCheckpoint(running_job, asyncio.get_running_loop())
+    await asyncio.to_thread(cp.begin, {"kind": "test", "layout": []}, 2)
+    await jobs.update_job(running_job, progress=0.575, result={"parts_done": 1, "parts_total": 2})
+    await cp.retrying()
+    status = await jobs.get_job(running_job, "owner")
+    assert status.stage == "retrying"
+    assert status.progress == pytest.approx(0.575)
+    assert status.result["parts_done"] == 1
+
+
+@pytest.mark.asyncio
 async def test_resume_after_second_turn_failure(running_job, monkeypatch):
     from gigaam_transcriber.checkpoints import JobCheckpoint, clear_checkpoint
 
