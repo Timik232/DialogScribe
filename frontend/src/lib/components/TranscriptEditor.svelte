@@ -15,9 +15,10 @@
 		replaceText,
 		countMatches,
 		validateDraft,
-		fullTextDiffers
+		fullTextDiffers,
+		prepareVersionRestore
 	} from '$lib/services/transcriptEditor';
-	import type { EditorSegment, Highlight, LegacySegment } from '$lib/services/transcriptEditor';
+	import type { Draft, EditorSegment, Highlight, LegacySegment, VersionContent } from '$lib/services/transcriptEditor';
 
 	export interface EditorDetail {
 		id: string;
@@ -33,21 +34,9 @@
 		duration: number;
 		language: string;
 	}
-	interface Draft {
-		title: string;
-		segments: EditorSegment[];
-		speaker_names: Record<string, string>;
-		highlights: Highlight[];
-	}
 	interface Version {
 		revision: number;
 		created_at: string;
-	}
-	interface VersionContent {
-		full_text: string;
-		segments_json: LegacySegment[];
-		speaker_names: Record<string, string>;
-		highlights: Highlight[];
 	}
 
 	let { detail, onsaved, ondirty }: {
@@ -89,6 +78,7 @@
 	let mergeFrom = $state('');
 	let mergeTo = $state('');
 	let versions = $state<Version[] | null>(null);
+	let pendingRestore = $state.raw<{ version: number; title: string | null | undefined; turns: Draft; fullText: Draft } | null>(null);
 	let cleanFillers = $state(false);
 	let useDictionary = $state(true);
 	let notice = $state('');
@@ -105,12 +95,17 @@
 	});
 
 	function change(next: Draft): void {
+		if (busy) return;
+		applyChange(next);
+	}
+	function applyChange(next: Draft): void {
 		undoStack = [...undoStack.slice(1 - UNDO_LIMIT), draft];
 		redoStack = [];
 		errors = [];
 		draft = next;
 	}
 	function undo(): void {
+		if (busy) return;
 		const previous = undoStack.at(-1);
 		if (!previous) return;
 		redoStack = [...redoStack, draft];
@@ -118,6 +113,7 @@
 		draft = previous;
 	}
 	function redo(): void {
+		if (busy) return;
 		const next = redoStack.at(-1);
 		if (!next) return;
 		undoStack = [...undoStack, draft];
@@ -203,6 +199,7 @@
 		document.getElementById(`editor-turn-text-${index}`)?.focus();
 	}
 	function useFullText(): void {
+		if (busy) return;
 		change({ ...draft, segments: [{ text: detail.full_text, start: 0, end: detail.duration }] });
 		mismatch = false;
 	}
@@ -217,7 +214,7 @@
 		};
 	}
 	async function save(): Promise<void> {
-		if (busy) return;
+		if (busy || pendingRestore) return;
 		errors = validateDraft(draft.segments, detail.duration);
 		if (errors.length) return;
 		busy = true;
@@ -245,7 +242,8 @@
 		redoStack = [];
 		errors = [];
 		conflict = false;
-		mismatch = false;
+		mismatch = fullTextDiffers(result.full_text, draft.segments);
+		pendingRestore = null;
 	}
 	async function reloadSaved(): Promise<void> {
 		if (busy) return;
@@ -263,7 +261,7 @@
 		}
 	}
 	async function overwriteSaved(): Promise<void> {
-		if (busy) return;
+		if (busy || pendingRestore) return;
 		errors = validateDraft(draft.segments, detail.duration);
 		if (errors.length) return;
 		busy = true;
@@ -301,18 +299,24 @@
 		error = '';
 		try {
 			const result = await fetchApi<VersionContent>('GET', `/api/saved-transcriptions/${detail.id}/versions/${version}`);
-			change({
-				...draft,
-				segments: normalizeSegments(result.segments_json, result.full_text, detail.duration),
-				speaker_names: { ...result.speaker_names },
-				highlights: (result.highlights ?? []).map((item) => ({ ...item }))
-			});
-			if (version === 0 && versions) versions = null;
+			const { turns, fullText } = prepareVersionRestore(result, { title: draft.title, duration: detail.duration });
+			if (fullText) pendingRestore = { version, title: result.title, turns, fullText };
+			else applyVersion(version, turns);
 		} catch (e) {
 			error = e instanceof ApiError && e.status === 404 ? 'Эта версия недоступна' : messageOf(e, 'Не удалось загрузить версию');
 		} finally {
 			busy = false;
 		}
+	}
+	function applyVersion(version: number, next: Draft): void {
+		applyChange(next);
+		pendingRestore = null;
+		mismatch = false;
+		if (version === 0) versions = null;
+	}
+	function chooseVersionText(source: 'fullText' | 'turns'): void {
+		if (busy || !pendingRestore) return;
+		applyVersion(pendingRestore.version, { ...pendingRestore[source], title: pendingRestore.title ?? draft.title });
 	}
 	async function postprocess(): Promise<void> {
 		if (busy) return;
@@ -327,7 +331,7 @@
 				error = 'Обработка вернула пустой результат — текст не изменён';
 				return;
 			}
-			change({ ...draft, segments: normalizeSegments(result.segments, '', detail.duration) });
+			applyChange({ ...draft, segments: normalizeSegments(result.segments, '', detail.duration) });
 		} catch (e) {
 			error = messageOf(e, 'Не удалось обработать текст');
 		} finally {
@@ -384,7 +388,7 @@
 	onkeydown={onShortcut}
 />
 
-<section class="editor" aria-label="Редактор расшифровки">
+<fieldset class="editor" aria-label="Редактор расшифровки" disabled={busy}>
 	<div class="field">
 		<label for="editor-title">Название</label>
 		<input class="input" id="editor-title" value={draft.title} oninput={(event) => change({ ...draft, title: event.currentTarget.value })} />
@@ -393,7 +397,21 @@
 	{#if analysisStale}
 		<p class="notice" role="status">Анализ устарел: текст изменён. Сохраните расшифровку и запустите анализ заново.</p>
 	{/if}
-	{#if mismatch}
+	{#if pendingRestore}
+		<div class="notice">
+			<p role="status">В версии {pendingRestore.version} полный текст отличается от реплик. Выберите, что восстановить в черновике.</p>
+			<details>
+				<summary>Сравнить текст и реплики версии</summary>
+				<label>Полный текст версии<textarea class="input" rows="3" readonly value={pendingRestore.fullText.segments[0].text}></textarea></label>
+				<label>Реплики версии<textarea class="input" rows="3" readonly value={pendingRestore.turns.segments.map((segment) => segment.text).join('\n')}></textarea></label>
+			</details>
+			<div class="row">
+				<button class="btn btn-secondary" onclick={() => chooseVersionText('fullText')}>Восстановить полный текст одной репликой</button>
+				<button class="btn btn-secondary" onclick={() => chooseVersionText('turns')}>Восстановить реплики с таймкодами</button>
+				<button class="btn btn-secondary" onclick={() => (pendingRestore = null)}>Не восстанавливать</button>
+			</div>
+		</div>
+	{:else if mismatch}
 		<div class="notice" role="status">
 			<p>Сохранённый текст отличается от реплик — старый редактор правил только текст. Выберите, что оставить в редакторе.</p>
 			<div class="row">
@@ -404,7 +422,7 @@
 	{/if}
 
 	<div class="toolbar">
-		<button class="btn btn-primary" onclick={save} disabled={busy || !dirty}>{busy ? 'Сохранение…' : 'Сохранить'}</button>
+		<button class="btn btn-primary" onclick={save} disabled={busy || !!pendingRestore || !dirty}>{busy ? 'Сохранение…' : 'Сохранить'}</button>
 		<button class="btn btn-secondary" onclick={undo} disabled={busy || !undoStack.length}>Отменить</button>
 		<button class="btn btn-secondary" onclick={redo} disabled={busy || !redoStack.length}>Повторить</button>
 		<button class="btn btn-secondary" onclick={openAnalysis} disabled={!plainText.trim()}>Открыть анализ</button>
@@ -422,7 +440,7 @@
 			Расшифровка изменена в другом окне. Ваши правки остаются в редакторе.
 			<div class="row">
 				<button class="btn btn-secondary" onclick={reloadSaved} disabled={busy}>Загрузить сохранённую версию</button>
-				<button class="btn btn-secondary" onclick={overwriteSaved} disabled={busy}>Перезаписать её моими правками</button>
+				<button class="btn btn-secondary" onclick={overwriteSaved} disabled={busy || !!pendingRestore}>Перезаписать её моими правками</button>
 			</div>
 		</div>
 	{/if}
@@ -532,13 +550,17 @@
 			<button class="btn btn-secondary" onclick={() => addSegment(-1)}>Добавить реплику</button>
 		{/if}
 	</div>
-</section>
+</fieldset>
 
 <style>
 	.editor {
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-3);
+		min-inline-size: 0;
+		margin: 0;
+		border: 0;
+		padding: 0;
 	}
 	.toolbar,
 	.row {

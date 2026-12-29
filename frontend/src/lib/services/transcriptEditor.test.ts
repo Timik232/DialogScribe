@@ -7,7 +7,8 @@ import {
 	mergeSegments,
 	replaceText,
 	validateDraft,
-	fullTextDiffers
+	fullTextDiffers,
+	prepareVersionRestore
 } from './transcriptEditor.ts';
 
 test('marks on boundaries go to the following turn and late marks stay at the end', () => {
@@ -66,6 +67,59 @@ test('old full_text that disagrees with old segments is detected, whitespace dif
 	const segments = [{ text: 'a', start: 0, end: 1 }, { text: 'b', start: 1, end: 2 }];
 	assert.equal(fullTextDiffers('a  b\n', segments), false);
 	assert.equal(fullTextDiffers('a c', segments), true);
+});
+
+test('a matching version restores its title, turns, speakers and highlights without asking for a text choice', () => {
+	const turns = [{ text: 'one', start: 0, end: 3, speaker: 'A' }, { text: 'two', start: 3, end: 6 }];
+	const speaker_names = { A: 'Alice' };
+	const highlights = [{ start: 2, end: null, label: 'Mark' }];
+	assert.deepEqual(prepareVersionRestore({
+		title: 'Saved title',
+		full_text: 'one\ntwo',
+		segments_json: turns,
+		speaker_names,
+		highlights
+	}, { title: 'Draft title', duration: 6 }), {
+		turns: { title: 'Saved title', segments: turns, speaker_names, highlights },
+		fullText: null
+	});
+});
+
+test('a mismatching version offers its exact full text and its timed turns as separate restores', () => {
+	const turns = [{ text: 'Old turns', start: 1, end: 4, speaker: 'A' }];
+	const speaker_names = { A: 'Alice' };
+	const highlights = [{ start: 2, end: null, label: 'Mark' }];
+	const restored = prepareVersionRestore({
+		title: 'Saved title',
+		full_text: 'Legacy-edited\nversion text',
+		segments_json: turns,
+		speaker_names,
+		highlights
+	}, { title: 'Draft title', duration: 6 });
+	assert.deepEqual(restored, {
+		turns: { title: 'Saved title', segments: turns, speaker_names, highlights },
+		fullText: {
+			title: 'Saved title',
+			segments: [{ text: 'Legacy-edited\nversion text', start: 0, end: 6 }],
+			speaker_names,
+			highlights
+		}
+	});
+});
+
+test('a legacy original without a title leaves the draft title intact', () => {
+	assert.deepEqual(prepareVersionRestore({
+		full_text: 'Original text',
+		segments_json: null
+	}, { title: 'Draft title', duration: 6 }), {
+		turns: {
+			title: 'Draft title',
+			segments: [{ text: 'Original text', start: 0, end: 6 }],
+			speaker_names: {},
+			highlights: []
+		},
+		fullText: null
+	});
 });
 
 test('replacement treats search as literal text', () => {

@@ -20,6 +20,21 @@ export interface Highlight {
 	label: string;
 }
 
+export interface Draft {
+	readonly title: string;
+	readonly segments: EditorSegment[];
+	readonly speaker_names: Record<string, string>;
+	readonly highlights: Highlight[];
+}
+
+export interface VersionContent {
+	readonly title?: string | null;
+	readonly full_text: string;
+	readonly segments_json?: LegacySegment[] | null;
+	readonly speaker_names?: Record<string, string> | null;
+	readonly highlights?: Highlight[] | null;
+}
+
 export function turnAtMark(segments: readonly EditorSegment[], start: number): number {
 	const index = segments.findIndex((segment) => segment.start >= start || segment.end > start);
 	return index === -1 ? segments.length - 1 : index;
@@ -92,4 +107,20 @@ function collapse(text: string): string {
 /** True when the saved full_text disagrees with the saved turns (the old editor saved full_text only). */
 export function fullTextDiffers(fullText: string, segments: readonly EditorSegment[]): boolean {
 	return collapse(fullText) !== collapse(segments.map((segment) => segment.text).join(' '));
+}
+
+export function prepareVersionRestore(
+	version: VersionContent,
+	current: { readonly title: string; readonly duration: number }
+): { turns: Draft; fullText: Draft | null } {
+	const turns: Draft = {
+		title: version.title ?? current.title,
+		segments: normalizeSegments(version.segments_json, version.full_text, current.duration),
+		speaker_names: { ...version.speaker_names },
+		highlights: (version.highlights ?? []).map((highlight) => ({ ...highlight }))
+	};
+	const fullText = fullTextDiffers(version.full_text, turns.segments)
+		? { ...turns, segments: [{ text: version.full_text, start: 0, end: current.duration }] }
+		: null;
+	return { turns, fullText };
 }
