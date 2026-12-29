@@ -24,6 +24,96 @@ def test_dictionary_replaces_literals_once_with_longest_match_and_boundaries():
     assert raw["text"].startswith("a.b SUITE")
 
 
+@pytest.mark.parametrize("with_names", [False, True])
+def test_dictionary_prefers_split_longest_alias_without_cascading(with_names: bool) -> None:
+    from gigaam_transcriber.transcript_processing import TranscriptOptions, process_transcript
+
+    raw = [
+        {"text": "возьмём КУБЕР", "start": 2, "end": 4, "speaker": "A", "confidence": 0.9},
+        {"text": "Нетис завтра", "start": 4, "end": 5, "speaker": "A"},
+    ]
+    options = TranscriptOptions(
+        terms=[
+            {"term": "Kubernetes", "aliases": ["кубер нетис"]},
+            {"term": "Kube", "aliases": ["кубер"]},
+            {"term": "Later", "aliases": ["kubernetes завтра"]},
+        ]
+    )
+    full_text = (
+        "Кубер: возьмём КУБЕР\r\nКубер: Нетис завтра\r\n"
+        if with_names else "возьмём КУБЕР Нетис завтра"
+    )
+
+    text, segments = process_transcript(full_text, raw, options)
+
+    assert text == (
+        "Кубер: возьмём Kubernetes\r\nКубер: завтра\r\n"
+        if with_names else "возьмём Kubernetes завтра"
+    )
+    assert segments == [{**raw[0], "text": "возьмём Kubernetes"}, {**raw[1], "text": "завтра"}]
+
+
+def test_dictionary_folds_fully_consumed_turns_into_the_replacement_range() -> None:
+    from gigaam_transcriber.transcript_processing import TranscriptOptions, process_transcript
+
+    raw = [
+        {"text": "кубер", "start": 0, "end": 1, "speaker": "A"},
+        {"text": "нетис", "start": 1, "end": 4, "speaker": "A"},
+        {"text": "кластер завтра", "start": 2, "end": 3, "speaker": "A"},
+        {"text": "с утра", "start": 3, "end": 5, "speaker": "A"},
+    ]
+    options = TranscriptOptions(
+        terms=[{"term": "Kubernetes", "aliases": ["кубер нетис кластер завтра с"]}]
+    )
+
+    text, segments = process_transcript("кубер нетис кластер завтра с утра", raw, options)
+
+    assert text == "Kubernetes утра"
+    assert segments == [
+        {**raw[0], "text": "Kubernetes", "end": 4},
+        {**raw[3], "text": "утра"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("speakers", "separator"),
+    [(("A", "B"), " "), (("A", "B"), "  "), ((None, None), " ")],
+)
+def test_dictionary_does_not_join_turns_without_shared_speaker(
+    speakers: tuple[str | None, str | None], separator: str
+) -> None:
+    from gigaam_transcriber.transcript_processing import TranscriptOptions, process_transcript
+
+    raw = [
+        {"text": "кубер", "start": 0, "end": 1, "speaker": speakers[0]},
+        {"text": "нетис", "start": 1, "end": 2, "speaker": speakers[1]},
+    ]
+    full_text = f"кубер{separator}нетис"
+    options = TranscriptOptions(
+        terms=[{"term": "Kubernetes", "aliases": ["кубер нетис", "кубер  нетис"]}]
+    )
+
+    assert process_transcript(full_text, raw, options) == (full_text, raw)
+
+
+def test_dictionary_limits_combined_growth_from_split_aliases() -> None:
+    from gigaam_transcriber.transcript_processing import (
+        TranscriptOptions,
+        TranscriptOutputLimitError,
+        process_transcript,
+    )
+
+    raw = [
+        {"text": word, "speaker": "A" if pair % 2 else "B"}
+        for pair in range(10_001)
+        for word in ("y", "z")
+    ]
+    options = TranscriptOptions(terms=[{"term": "x" * 100, "aliases": ["y z"]}])
+
+    with pytest.raises(TranscriptOutputLimitError):
+        process_transcript(" ".join(turn["text"] for turn in raw), raw, options)
+
+
 def test_unicode_casefold_collision_includes_canonical_terms():
     from gigaam_transcriber.transcript_processing import (
         AmbiguousDictionaryError,
