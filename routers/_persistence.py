@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.clock import local_timestamp
-from gigaam_transcriber.models import SavedTranscription
+from gigaam_transcriber.models import SavedTranscription, TranscriptVersion
 from gigaam_transcriber.titles import generate_title
 
 logger = logging.getLogger("dialogscribe-api")
@@ -63,6 +63,26 @@ def _normalize_segments(value: Any) -> list[Any]:
     return list(value)
 
 
+async def insert_transcript(
+    db: AsyncSession, obj: SavedTranscription, original: Mapping[str, Any] | None = None,
+) -> None:
+    """Keep the original private, in the same transaction as the processed result."""
+    obj.revision = 1 if original else 0
+    db.add(obj)
+    await db.flush()
+    if original:
+        db.add(TranscriptVersion(
+            transcription_id=obj.id, revision=0,
+            snapshot={
+                "full_text": original["full_text"],
+                "segments_json": _normalize_segments(original.get("segments_json")),
+                "speaker_names": dict(original.get("speaker_names") or {}),
+                "highlights": obj.highlights or [],
+            },
+        ))
+        await db.flush()
+
+
 async def persist_transcription_result(
     db: AsyncSession,
     user_id: str,
@@ -93,8 +113,7 @@ async def persist_transcription_result(
         duration=float(result.get("duration") or 0.0),
         language=str(result.get("language") or "ru"),
     )
-    db.add(obj)
-    await db.flush()
+    await insert_transcript(db, obj, result.get("_original"))
     return obj
 
 

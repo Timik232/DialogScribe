@@ -7,9 +7,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import delete, select, update
 from sqlalchemy import func as sa_func
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.auth import get_current_user
@@ -18,11 +18,12 @@ from gigaam_transcriber.database import get_db
 from gigaam_transcriber.insights import extract_action_items, generate_suggested_steps
 from gigaam_transcriber.limits import check_limit
 from gigaam_transcriber.mindmap import generate_mindmap_markdown
-from gigaam_transcriber.models import SavedTranscription, User
+from gigaam_transcriber.models import SavedTranscription, TranscriptVersion, User
 from gigaam_transcriber.summarizer import LLMClient, generate_summary
 from gigaam_transcriber.titles import generate_title
 from gigaam_transcriber.usage import track_usage
 from routers._helpers import api_error, logger
+from routers._persistence import insert_transcript
 from routers.correlation import get_correlation_id
 
 router = APIRouter(prefix="/api", tags=["saved-transcriptions"])
@@ -102,18 +103,53 @@ def _normalize_segments(value: Any) -> list[Any]:
 
 # ── Pydantic schemas ────────────────────────────────────────────────
 
+class Highlight(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    label: str = Field(default="", max_length=200)
+
+
+class EditedTurn(BaseModel):
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(ge=0, allow_inf_nan=False)
+    text: str
+    speaker: str | None = Field(default=None, max_length=200)
+    confidence: float | None = Field(default=None, allow_inf_nan=False)
+
+
+def _marks(items: list[Highlight], duration: float) -> list[dict[str, Any]]:
+    for mark in items:
+        if mark.start > duration or (mark.end is not None and not mark.start < mark.end <= duration):
+            raise HTTPException(422, "Метка вне времени записи или конец не позже начала")
+    return [mark.model_dump() for mark in sorted(items, key=lambda mark: mark.start)]
+
+
 class SaveRequest(BaseModel):
-    title: str | None = None
+    title: str | None = Field(default=None, max_length=255)
     full_text: str
-    segments: Sequence[Any] | None = None
+    segments: list[dict[str, Any]] | None = None
     speaker_names: Mapping[str, Any] | None = None
-    duration: float
+    duration: float = Field(ge=0, allow_inf_nan=False)
     language: str = "ru"
+    highlights: list[Highlight] = Field(default_factory=list, max_length=500)
+    clean_fillers: bool | None = None
+    use_dictionary: bool | None = None
+
+    @field_validator("segments")
+    @classmethod
+    def _valid_text(cls, value):
+        if any(not isinstance(segment.get("text"), str) for segment in value or []):
+            raise ValueError("Каждая реплика должна содержать текст")
+        return value
 
 
 class UpdateRequest(BaseModel):
-    title: str | None = None
+    title: str | None = Field(default=None, max_length=255)
     full_text: str | None = None
+    segments: list[EditedTurn] | None = Field(default=None, min_length=1)
+    speaker_names: dict[str, str] | None = None
+    highlights: list[Highlight] | None = Field(default=None, max_length=500)
+    revision: int | None = Field(default=None, ge=0)
 
 
 class TranscriptionResponse(BaseModel):
@@ -179,6 +215,10 @@ def _to_dict(t: SavedTranscription) -> dict[str, Any]:
         "title": t.title,
         "full_text": t.full_text,
         "analysis_text": t.analysis_text,
+        "analysis_stale": bool(t.analysis_text and t.analysis_revision != t.revision),
+        "highlights": t.highlights or [],
+        "revision": t.revision or 0,
+        "has_original": bool(t.revision),
         "segments_json": _normalize_segments(t.segments_json),
         "speaker_names": t.speaker_names,
         "duration": t.duration,
@@ -219,31 +259,44 @@ async def create_transcription(
     if not body.full_text or not body.full_text.strip():
         raise HTTPException(status_code=422, detail="full_text must not be empty")
 
-    # Явный заголовок пользователь выбрал сам — уважаем его; иначе LLM
-    # формулирует суть диалога, а при недоступности LLM — дефолт с датой.
-    title = (body.title or "").strip()
-    if not title:
-        title = await generate_title(body.full_text) or _generate_default_title(body.duration)
+    marks = _marks(body.highlights, body.duration)
     _reject_oversized(
         {
-            "title": title,
+            "title": body.title,
             "full_text": body.full_text,
             "segments": body.segments,
             "speaker_names": body.speaker_names,
+            **({"highlights": marks} if marks else {}),
         }
     )
 
+    text, segments = body.full_text, _normalize_segments(body.segments)
+    original = None
+    if segments or body.clean_fillers is not None or body.use_dictionary is not None:
+        from gigaam_transcriber.transcript_processing import process_saved_input
+
+        text, segments = await process_saved_input(
+            db, _user.id, body.full_text, segments, body.clean_fillers, body.use_dictionary,
+        )
+        if text != body.full_text or segments != (body.segments or []):
+            original = {"full_text": body.full_text, "segments_json": body.segments,
+                        "speaker_names": body.speaker_names}
+            _reject_oversized({"full_text": text, "segments": segments, "highlights": marks,
+                               "speaker_names": body.speaker_names, "title": body.title})
+    title = (body.title or "").strip()
+    if not title:
+        title = await generate_title(text) or _generate_default_title(body.duration)
     obj = SavedTranscription(
         user_id=_user.id,
         title=title,
-        full_text=body.full_text,
-        segments_json=_normalize_segments(body.segments),
+        full_text=text,
+        segments_json=segments,
+        highlights=marks,
         speaker_names=body.speaker_names or {},
         duration=body.duration,
         language=body.language,
     )
-    db.add(obj)
-    await db.flush()
+    await insert_transcript(db, obj, original)
     await db.commit()
     await db.refresh(obj)
     return _to_dict(obj)
@@ -304,32 +357,90 @@ async def update_transcription(
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(SavedTranscription).where(
-            SavedTranscription.id == transcription_id,
-            SavedTranscription.user_id == _user.id,
-        )
+    obj = await _get_owned_transcription(transcription_id, _user, db)
+    if body.revision is not None and body.revision != obj.revision:
+        raise HTTPException(409, "Запись уже изменена. Откройте свежую версию.")
+    changes: dict[str, Any] = {}
+    if body.title is not None:
+        if not body.title.strip():
+            raise HTTPException(422, "Пустой заголовок")
+        changes["title"] = body.title.strip()
+    if body.segments is not None:
+        previous = 0.0
+        for turn in body.segments:
+            if not turn.text.strip() or not previous <= turn.start <= turn.end <= obj.duration + 0.05:
+                raise HTTPException(422, "Проверьте текст, время и порядок реплик")
+            previous = turn.start
+        changes["segments_json"] = [
+            {**turn.model_dump(exclude_none=True), "text": turn.text.strip()} for turn in body.segments
+        ]
+        changes["full_text"] = " ".join(t["text"] for t in changes["segments_json"])
+    elif body.full_text is not None:
+        if not body.full_text.strip():
+            raise HTTPException(422, "Пустой текст")
+        changes["full_text"] = body.full_text
+        # A legacy edit cannot map a new body back onto arbitrary timecodes.
+        if obj.segments_json and body.full_text != obj.full_text:
+            changes["segments_json"] = []
+    if body.speaker_names is not None:
+        if any(not key.strip() or max(len(key), len(value)) > 200 for key, value in body.speaker_names.items()):
+            raise HTTPException(422, "Некорректное имя спикера")
+        changes["speaker_names"] = body.speaker_names
+    if body.highlights is not None:
+        changes["highlights"] = _marks(body.highlights, obj.duration)
+    _reject_oversized(changes)
+    if all(getattr(obj, key) == value for key, value in changes.items()):
+        return _to_dict(obj)
+    revision = obj.revision
+    snapshot = {
+        "title": obj.title, "full_text": obj.full_text, "segments_json": _normalize_segments(obj.segments_json),
+        "speaker_names": obj.speaker_names or {}, "highlights": obj.highlights or [],
+    }
+    # Conditional write protects overlapping saves even on SQLite.
+    written = await db.scalar(
+        update(SavedTranscription).where(
+            SavedTranscription.id == obj.id, SavedTranscription.user_id == _user.id,
+            SavedTranscription.revision == revision,
+        ).values(**changes, revision=revision + 1, updated_at=_utcnow()).returning(SavedTranscription.id)
     )
-    obj = result.scalar_one_or_none()
-    if not obj:
-        raise HTTPException(status_code=404, detail="Transcription not found")
-
-    incoming: dict[str, Any] = {}
-    if body.title is not None:
-        incoming["title"] = body.title
-    if body.full_text is not None:
-        incoming["full_text"] = body.full_text
-    _reject_oversized(incoming)
-
-    if body.title is not None:
-        obj.title = body.title
-    if body.full_text is not None:
-        obj.full_text = body.full_text
-    obj.updated_at = datetime.utcnow()
-
+    if not written:
+        raise HTTPException(409, "Запись уже изменена. Откройте свежую версию.")
+    db.add(TranscriptVersion(transcription_id=obj.id, revision=revision, snapshot=snapshot))
+    if revision > 20:
+        await db.execute(delete(TranscriptVersion).where(
+            TranscriptVersion.transcription_id == obj.id,
+            TranscriptVersion.revision > 0, TranscriptVersion.revision <= revision - 20,
+        ))
     await db.commit()
     await db.refresh(obj)
     return _to_dict(obj)
+
+
+@router.get("/saved-transcriptions/{transcription_id}/versions")
+async def list_versions(
+    transcription_id: str, _user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    await _get_owned_transcription(transcription_id, _user, db)
+    rows = await db.execute(
+        select(TranscriptVersion.revision, TranscriptVersion.created_at)
+        .where(TranscriptVersion.transcription_id == transcription_id)
+        .order_by(TranscriptVersion.revision.desc())
+    )
+    return [{"revision": v, "created_at": created} for v, created in rows]
+
+
+@router.get("/saved-transcriptions/{transcription_id}/versions/{revision}")
+async def get_version(
+    transcription_id: str, revision: int,
+    _user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    await _get_owned_transcription(transcription_id, _user, db)
+    snapshot = await db.scalar(select(TranscriptVersion.snapshot).where(
+        TranscriptVersion.transcription_id == transcription_id, TranscriptVersion.revision == revision,
+    ))
+    if snapshot is None:
+        raise HTTPException(404, "Версия не найдена")
+    return snapshot
 
 
 @router.delete("/saved-transcriptions/{transcription_id}", status_code=204)
@@ -348,12 +459,42 @@ async def delete_transcription(
     if not obj:
         raise HTTPException(status_code=404, detail="Transcription not found")
 
+    await db.execute(delete(TranscriptVersion).where(TranscriptVersion.transcription_id == obj.id))
     await db.delete(obj)
     await db.commit()
     return None
 
 
 # ── Analyze endpoint ─────────────────────────────────────────────────
+
+def _analysis_input(obj: SavedTranscription) -> str:
+    """Include speaker labels and emphasis, never private marker notes."""
+    turns = _normalize_segments(obj.segments_json)
+    if not turns or not all(isinstance(s, dict) and isinstance(s.get("text"), str) for s in turns):
+        return obj.full_text
+    plain = " ".join(s["text"] for s in turns)
+    named = "\n".join(f"{s.get('speaker')}: {s['text']}" for s in turns)
+    if obj.full_text not in (plain, named):
+        # Legacy full-text edits can be newer than the stored segments.
+        return obj.full_text
+    lines = []
+    for turn in turns:
+        speaker = turn.get("speaker")
+        name = (obj.speaker_names or {}).get(speaker, speaker) if isinstance(speaker, str) else None
+        line = f"{name}: {turn['text']}" if name else turn["text"]
+        start, end = turn.get("start"), turn.get("end")
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            for mark in obj.highlights or []:
+                if mark["end"] is None:
+                    hit = start <= mark["start"] < end or start == mark["start"] == end
+                else:
+                    hit = start < mark["end"] and end > mark["start"]
+                if hit:
+                    line = "[Важно] " + line
+                    break
+        lines.append(line)
+    return "\n".join(lines)
+
 
 @router.post("/saved-transcriptions/{transcription_id}/analyze")
 async def analyze_transcription(
@@ -378,7 +519,7 @@ async def analyze_transcription(
         raise HTTPException(status_code=400, detail="Transcription has no text to analyze")
 
     try:
-        full_text = obj.full_text
+        full_text = _analysis_input(obj)
         summary_md = await generate_summary(full_text, "general", llm_client)
         mindmap_md = await asyncio.to_thread(generate_mindmap_markdown, full_text, llm_client)
         insights = await asyncio.to_thread(extract_action_items, full_text, llm_client)
@@ -412,6 +553,7 @@ async def analyze_transcription(
         )
 
         obj.analysis_text = analysis_text
+        obj.analysis_revision = obj.revision
         await db.commit()
         await db.refresh(obj)
         await track_usage(db, _user.id, "llm_call", 1.0)
@@ -573,7 +715,7 @@ async def get_shared_transcription(
     return PublicShareResponse(
         title=obj.title,
         full_text=obj.full_text,
-        analysis_text=obj.analysis_text,
+        analysis_text=obj.analysis_text if obj.analysis_revision == obj.revision else None,
         segments_json=_normalize_segments(obj.segments_json),
         speaker_names=obj.speaker_names,
         duration=obj.duration,

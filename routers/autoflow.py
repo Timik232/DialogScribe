@@ -23,6 +23,7 @@ from gigaam_transcriber.ws_protocol import (
     ws_db_session,
 )
 from routers._helpers import SUPPORTED_EXTENSIONS, _map_diarization
+from routers._persistence import insert_transcript
 from routers.correlation import get_correlation_id
 
 logger = logging.getLogger("dialogscribe-autoflow")
@@ -97,8 +98,14 @@ async def _persist_autoflow_result(
         language=tr.language or "ru",
         analysis_text=analysis_text,
     )
+    original = getattr(result, "original_transcript", None)
     async with async_session_factory() as db:
-        db.add(obj)
+        if original is not None:
+            await insert_transcript(db, obj, original)
+            if analysis_text:
+                obj.analysis_revision = obj.revision
+        else:
+            db.add(obj)
         await db.commit()
     logger.info(
         "Autoflow session %s persisted as saved transcription %s",
@@ -132,6 +139,19 @@ async def autoflow_ws(ws: WebSocket):
         upload = BinaryUpload(ws, channel=channel)
         meta = await upload.receive_meta()
         if meta is None:
+            return
+
+        clean_fillers = meta.get("clean_fillers")
+        use_dictionary = meta.get("use_dictionary")
+        if any(value is not None and not isinstance(value, bool) for value in (clean_fillers, use_dictionary)):
+            await channel.close_terminal(
+                {
+                    "type": "error",
+                    "stage": "error",
+                    "session_id": session_id,
+                    "message": "Некорректные параметры обработки транскрипции.",
+                },
+            )
             return
 
         filename = str(meta.get("filename") or "audio.wav")
@@ -176,6 +196,8 @@ async def autoflow_ws(ws: WebSocket):
             "include_summary": include_summary,
             "include_mindmap": include_mindmap,
             "denoise": denoise,
+            "clean_fillers": clean_fillers,
+            "use_dictionary": use_dictionary,
         }
 
         def progress_callback(event: StageEvent) -> None:

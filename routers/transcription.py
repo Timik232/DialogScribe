@@ -12,6 +12,7 @@ from gigaam_transcriber.database import async_session_factory, get_db
 from gigaam_transcriber.limits import check_limit
 from gigaam_transcriber.models import User, UserSettings
 from gigaam_transcriber.rate_limit import user_rate_limit
+from gigaam_transcriber.transcript_processing import original_snapshot, process_saved_input
 from gigaam_transcriber.usage import track_usage
 from routers._helpers import (
     _handle_transcription_exception,
@@ -95,7 +96,34 @@ def _transcribe_upload(
     except HTTPException:
         raise
     except Exception as e:
-        raise _handle_transcription_exception(e)
+        raise _handle_transcription_exception(e) from e
+
+
+async def _process_and_finalize(
+    db: AsyncSession,
+    user: User,
+    result: dict,
+    clean_fillers: bool | None,
+    use_dictionary: bool | None,
+    *,
+    origin: str,
+    filename: str | None,
+) -> dict:
+    raw_text, raw_segments = result["text"], result.get("segments") or []
+    text, segments = await process_saved_input(
+        db, user.id, raw_text, raw_segments, clean_fillers, use_dictionary,
+    )
+    if (text, segments) == (raw_text, raw_segments):
+        _finalize(user, result, origin=origin, filename=filename)
+        return result
+    public = {**result, "text": text, "segments": segments}
+    _finalize(
+        user,
+        {**public, "_original": original_snapshot(raw_text, raw_segments)},
+        origin=origin,
+        filename=filename,
+    )
+    return public
 
 
 @router.post("/transcribe", dependencies=[Depends(user_rate_limit("upload"))])
@@ -107,6 +135,8 @@ async def transcribe(
     denoise: Annotated[str | None, Form()] = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    clean_fillers: Annotated[bool | None, Form()] = None,
+    use_dictionary: Annotated[bool | None, Form()] = None,
 ) -> dict:
     await check_limit(db, user.id, "transcription_minutes")
     stmt = select(UserSettings.asr_provider).where(UserSettings.user_id == user.id)
@@ -121,8 +151,9 @@ async def transcribe(
     duration_minutes = result.get("duration", 0) / 60
     await track_usage(db, user.id, "transcription_minutes", duration_minutes)
     await track_usage(db, user.id, "file_upload", 1.0)
-    _finalize(user, result, origin="upload", filename=file.filename)
-    return result
+    return await _process_and_finalize(
+        db, user, result, clean_fillers, use_dictionary, origin="upload", filename=file.filename,
+    )
 
 
 @router.post("/transcribe/microphone", dependencies=[Depends(user_rate_limit("upload"))])
@@ -134,6 +165,8 @@ async def transcribe_microphone(
     denoise: Annotated[str | None, Form()] = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    clean_fillers: Annotated[bool | None, Form()] = None,
+    use_dictionary: Annotated[bool | None, Form()] = None,
 ) -> dict:
     await check_limit(db, user.id, "transcription_minutes")
     stmt = select(UserSettings.asr_provider).where(UserSettings.user_id == user.id)
@@ -147,5 +180,7 @@ async def transcribe_microphone(
     )
     duration_minutes = result.get("duration", 0) / 60
     await track_usage(db, user.id, "transcription_minutes", duration_minutes)
-    _finalize(user, result, origin="microphone", filename=file.filename)
-    return result
+    return await _process_and_finalize(
+        db, user, result, clean_fillers, use_dictionary,
+        origin="microphone", filename=file.filename,
+    )

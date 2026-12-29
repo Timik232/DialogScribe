@@ -87,6 +87,8 @@ async def submit_job(
     denoise: Annotated[str | None, Form()] = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    clean_fillers: Annotated[bool | None, Form()] = None,
+    use_dictionary: Annotated[bool | None, Form()] = None,
 ) -> dict[str, Any]:
     await check_limit(db, user.id, "transcription_minutes")
 
@@ -107,6 +109,10 @@ async def submit_job(
         with spool_upload(file) as tmp_path:
             size = os.path.getsize(tmp_path)
             params = _clean_params(diarization_mode, language, denoise, None)
+            if clean_fillers is not None:
+                params["clean_fillers"] = clean_fillers
+            if use_dictionary is not None:
+                params["use_dictionary"] = use_dictionary
             job_id = new_job_id()
             final_path = job_input_path(job_id, filename)
             # shutil.move, not os.replace: the spool tempfile lives on the
