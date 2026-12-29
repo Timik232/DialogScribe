@@ -118,6 +118,33 @@ def _wait_terminal(client, job_id, timeout=5.0):
 
 
 class TestJobsApi:
+    def test_completion_is_not_published_while_input_cleanup_is_pending(self, client, job_env, monkeypatch):
+        from gigaam_transcriber import jobs
+
+        c, _, _ = client
+        entered, release = threading.Event(), threading.Event()
+        cleanup = jobs._cleanup_terminal_job
+
+        async def hold_cleanup(job):
+            if job.status == "completed" and job.input_filename == "delayed-cleanup.wav":
+                entered.set()
+                assert await asyncio.to_thread(release.wait, 5)
+            await cleanup(job)
+
+        monkeypatch.setattr(jobs, "_cleanup_terminal_job", hold_cleanup)
+        job_id = c.post("/api/jobs", files=[_audio_file("delayed-cleanup.wav")]).json()["id"]
+        try:
+            assert entered.wait(5)
+            assert (job_env / f"{job_id}.wav").exists()
+            status = c.get(f"/api/jobs/{job_id}").json()
+            assert status["status"] == "processing" and status["stage"] == "saving"
+            assert status["result"] is None and status["finished_at"] is None
+        finally:
+            release.set()
+        final = _wait_terminal(c, job_id)
+        assert final["status"] == "completed" and final["result"]["text"]
+        assert not (job_env / f"{job_id}.wav").exists()
+
     def test_startup_recovers_queued_and_processing_jobs_with_input(self, job_app, job_env):
         app, transcriber = job_app
         job_env.mkdir()
