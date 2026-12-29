@@ -27,6 +27,7 @@ test('tag validation trims and enforces count and length', () => {
 	assert.ok(addTag([], 'x'.repeat(41)).error);
 	assert.ok(addTag(Array.from({ length: 20 }, (_, i) => String(i)), 'new').error);
 	assert.ok(addTag(['hello'], ' hello ').error);
+	assert.ok(addTag(['Релиз'], ' РЕЛИЗ ').error);
 });
 
 test('chat history keeps only the last eight bounded messages', () => {

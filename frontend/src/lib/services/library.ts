@@ -33,7 +33,7 @@ export function addTag(tags: string[], input: string): { tags: string[]; error: 
 	const tag = input.trim();
 	if (!tag) return { tags, error: 'Введите название тега' };
 	if (tag.length > 40) return { tags, error: 'Тег не должен превышать 40 символов' };
-	if (tags.includes(tag)) return { tags, error: 'Тег уже добавлен' };
+	if (tags.some((current) => current.toLowerCase() === tag.toLowerCase())) return { tags, error: 'Тег уже добавлен' };
 	if (tags.length >= 20) return { tags, error: 'Можно добавить не более 20 тегов' };
 	return { tags: [...tags, tag], error: '' };
 }
