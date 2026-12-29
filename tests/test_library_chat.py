@@ -153,6 +153,26 @@ def test_upstream_error_does_not_leak_prompt(library):
     assert "PRIVATE_TRANSCRIPT" not in response.text
 
 
+def test_followup_does_not_resend_answers_after_deletion(library):
+    c, llm = library
+    assert c.delete("/api/saved-transcriptions/old").status_code == 204
+    history = [{"role": "user", "content": "Какой бюджет?"},
+               {"role": "assistant", "content": "Удалённая сумма 789 [1]"}]
+    assert c.post(CHAT, json={"question": "А сроки?", "history": history}).status_code == 200
+    prompt = llm.call.call_args.args[1]
+    assert "Какой бюджет?" in prompt
+    assert "Удалённая сумма" not in prompt
+
+
+def test_overlapping_window_keeps_followup_decision(library):
+    c, llm = library
+    text = "Бюджет согласован. Бюджет выделен. " + "Фон. " * 235 + "Бюджет отменили."
+    assert c.put("/api/saved-transcriptions/old", json={"full_text": text}).status_code == 200
+    result = c.post(CHAT, json={"question": "Бюджет?"}).json()
+    assert "Бюджет отменили." in llm.call.call_args.args[1]
+    assert any("Бюджет согласован." in source["excerpt"] for source in result["sources"])
+
+
 def test_broad_question_samples_the_period_not_only_latest_meetings(library):
     c, _ = library
     result = c.post(CHAT, json={"question": "О чём говорили на встречах?"}).json()

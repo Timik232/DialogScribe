@@ -109,15 +109,24 @@ def _rank(rows, tags: dict[str, list[str]], terms: dict[str, int]) -> list[Passa
             best.append((score, offset))
             if offset + _WINDOW >= len(row.full_text):
                 break
-        selected: list[int] = []
+        selected: list[tuple[int, int]] = []
         for score, offset in sorted(best, key=lambda item: -item[0]):
-            if any(abs(offset - other) < _WINDOW for other in selected):
+            end = min(offset + _WINDOW, len(row.full_text))
+            for left, right in selected:
+                if left <= offset < right:
+                    offset = right
+                if offset < left < end:
+                    end = left
+            excerpt = row.full_text[offset:end]
+            if not excerpt.strip():
                 continue
-            excerpt = row.full_text[offset:offset + _WINDOW]
+            if selected:
+                counts = Counter(_words(excerpt))
+                score = sum(weight * (1 + n / (n + 2)) for w, n in counts.items() if (weight := terms.get(w)))
             index, start, rendered = _locate(row, terms, offset, excerpt)
             passages.append(Passage(row.id, row.title, row.created_at, row.revision, rendered,
                                     score + meta_score, index, start))
-            selected.append(offset)
+            selected.append((offset, end))
             if len(selected) == 3:
                 break
     return passages

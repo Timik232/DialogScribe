@@ -278,7 +278,8 @@ async def library_chat(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     user_id = user.id
-    history = [m.model_dump() for m in body.history]
+    # Previous answers can quote meetings that have since been edited or removed.
+    history = [m.model_dump() for m in body.history if m.role == "user"]
     scope = (body.q, body.tags, body.date_from, body.date_to)
     try:
         conditions = library_conditions(user_id, *scope)
