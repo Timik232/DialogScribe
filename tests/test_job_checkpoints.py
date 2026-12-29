@@ -1,6 +1,7 @@
 """Use the real WAV slicer, worker bridge and transactional store, not a live model."""
 
 import asyncio
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -63,6 +64,26 @@ async def running_job(tmp_path, monkeypatch):
         yield job.id
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_respects_age_ownership_and_symlinks(running_job, tmp_path, monkeypatch):
+    root = tmp_path / "jobs"
+    monkeypatch.setattr(jobs, "JOB_STORE_DIR", root)
+    orphan = jobs.job_input_path(jobs.new_job_id(), "audio.wav")
+    fresh = jobs.job_input_path(jobs.new_job_id(), "audio.wav")
+    owned = jobs.job_input_path(running_job, "audio.wav")
+    other = root / "notes.wav"
+    link = jobs.job_input_path(jobs.new_job_id(), "audio.wav")
+    for path in (orphan, fresh, owned, other):
+        path.write_bytes(b"fixture")
+        if path != fresh:
+            os.utime(path, (1, 1))
+    link.symlink_to(other)
+    await jobs.update_job(running_job, input_path=str(owned))
+    await jobs.clean_up_jobs()
+    assert not orphan.exists()
+    assert fresh.exists() and owned.exists() and other.exists() and link.is_symlink()
 
 
 @pytest.mark.asyncio

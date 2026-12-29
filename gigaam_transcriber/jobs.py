@@ -29,6 +29,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gigaam_transcriber.audio_processor import AudioProcessor
 from gigaam_transcriber.database import async_session_factory
 from gigaam_transcriber.exceptions import ASRError
 from gigaam_transcriber.models import TranscriptionJob
@@ -316,6 +317,32 @@ async def _cleanup_terminal_job(job: TranscriptionJob) -> None:
         await db.commit()
 
 
+async def _remove_abandoned_uploads() -> None:
+    """Only collect old job-shaped files left between move and INSERT."""
+    if not JOB_STORE_DIR.is_dir():
+        return
+    cutoff = time.time() - 3600
+    formats = AudioProcessor.AUDIO_FORMATS | AudioProcessor.VIDEO_FORMATS
+    for path in JOB_STORE_DIR.iterdir():
+        if path.suffix not in formats or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            candidate = uuid_lib.UUID(path.stem)
+        except ValueError:
+            continue
+        if candidate.version != 4 or str(candidate) != path.stem:
+            continue
+        try:
+            if path.stat().st_mtime >= cutoff:
+                continue
+            async with async_session_factory() as db:
+                if await db.scalar(select(TranscriptionJob.id).where(TranscriptionJob.id == path.stem)):
+                    continue
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not clean abandoned upload %s", candidate)
+
+
 async def clean_up_jobs() -> None:
     """Retry unfinished artifact cleanup and expire old ASR failures."""
     async with async_session_factory() as db:
@@ -335,6 +362,7 @@ async def clean_up_jobs() -> None:
             await _cleanup_terminal_job(job)
         except Exception:
             logger.exception("Artifact cleanup failed for job %s", job.id)
+    await _remove_abandoned_uploads()
 
 
 async def run_job_cleanup() -> None:
