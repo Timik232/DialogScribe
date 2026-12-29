@@ -15,7 +15,7 @@
 	import SpeakingStatsBar from '$lib/components/SpeakingStatsBar.svelte';
 	import TranscriptOptions from '$lib/components/TranscriptOptions.svelte';
 	import LiveHighlights from '$lib/components/LiveHighlights.svelte';
-	import { RecordingClock, closeInterval, normalizeSegment, prepareSave, type LiveHighlight, type TimedSegment } from '$lib/services/live-highlights';
+	import { RecordingClock, closeInterval, normalizeSegment, prepareSave, type LiveHighlight } from '$lib/services/live-highlights';
 
 	type PendingDrain = 'none' | 'pause' | 'resume' | 'stop';
 
@@ -70,10 +70,6 @@
 	const totalWords = $derived(
 		transcriptSegments.reduce((acc, s) => acc + s.text.trim().split(/\s+/).filter(Boolean).length, 0)
 	);
-	/** Every committed segment carries normalized `start`/`end` in recorded seconds. */
-	const timedSegments = $derived<TimedSegment[]>(
-		transcriptSegments.map((segment) => ({ ...segment, start: segment.start ?? 0, end: segment.end ?? segment.start ?? 0 }))
-	);
 	const wordsPerMinute = $derived(
 		sessionSeconds > 0 ? Math.round((totalWords / sessionSeconds) * 60) : 0
 	);
@@ -107,7 +103,7 @@
 		if (saveState === 'saving' || transcriptSegments.length === 0 || !canSave) return;
 		saveState = 'saving';
 		try {
-			const payload = prepareSave(timedSegments, highlights, activeInterval, clock.seconds(performance.now()));
+			const payload = prepareSave(transcriptSegments, highlights, activeInterval, clock.seconds(performance.now()));
 			const result = await fetchApi<{ id: string }>('POST', '/api/saved-transcriptions', {
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -136,7 +132,7 @@
 	}
 
 	function resumeClock(): void {
-		if (captureRecording && !recordingPaused) clock.start(performance.now(), Date.now());
+		if (captureRecording && !recordingPaused) clock.start(performance.now());
 	}
 
 	function handleCaptureChange(recording: boolean): void {
@@ -273,7 +269,7 @@
 			const client = new LiveHintsClient();
 
 			client.onTranscript = (segment) => {
-				stream = applyTranscript(stream, normalizeSegment(segment, clock, performance.now(), sessionOffset));
+				stream = applyTranscript(stream, normalizeSegment(segment, sessionOffset));
 			};
 
 			client.onPreview = (preview) => {
@@ -416,10 +412,9 @@
 		}
 	}
 
-	function handleAudioChunk(audio: ArrayBuffer, source: 'mic' | 'tab'): void {
-		if (wsClient && !recordingPaused) {
-			wsClient.sendAudioChunk(audio, source);
-		}
+	function handleAudioChunk(audio: ArrayBuffer, source: 'mic' | 'tab', origin?: number): void {
+		// A stopped recorder can still deliver its pre-pause tail.
+		wsClient?.sendAudioChunk(audio, source, origin);
 	}
 
 	function handlePcmPacket(source: 'mic' | 'tab', samples: Int16Array): void {
@@ -431,8 +426,13 @@
 	async function togglePause(): Promise<void> {
 		if (audioMode !== 'stream' || !sessionActive) {
 			recordingPaused = !recordingPaused;
-			if (recordingPaused) pauseClock();
-			else resumeClock();
+			if (recordingPaused) {
+				pauseClock();
+				capture?.pauseLegacyCapture();
+			} else {
+				resumeClock();
+				if (captureRecording) capture?.resumeLegacyCapture();
+			}
 			return;
 		}
 		if (busy) return;
@@ -608,6 +608,7 @@
 			{maxPacketSamples}
 			paused={recordingPaused}
 			onchunk={handleAudioChunk}
+			legacyOrigin={() => clock.seconds(performance.now()) - sessionOffset}
 			onpacket={handlePcmPacket}
 			onstart={gateCaptureStart}
 			onstop={handleCaptureStopped}
@@ -642,7 +643,7 @@
 				{highlights}
 				{activeInterval}
 				{canMark}
-				segments={timedSegments}
+				segments={transcriptSegments}
 				onpoint={markPoint}
 				oninterval={toggleInterval}
 				onlabel={updateHighlight}

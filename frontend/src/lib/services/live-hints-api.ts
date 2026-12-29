@@ -66,6 +66,7 @@ export class LiveHintsClient {
 	private noReconnect = false;
 	private closedByUser = false;
 	private streamParams: LiveStreamParams | null = null;
+	private legacyCaptureTiming = false;
 	private sequencer = new PcmSequencer();
 
 	onTranscript: (segment: LiveTranscriptSegment) => void = () => {};
@@ -90,6 +91,7 @@ export class LiveHintsClient {
 		this.ws = new WebSocket(wsUrl);
 		this.ws.binaryType = 'arraybuffer';
 		this.closedByUser = false;
+		this.legacyCaptureTiming = false;
 
 		return new Promise((resolve, reject) => {
 			if (!this.ws) {
@@ -139,6 +141,7 @@ export class LiveHintsClient {
 							this.onError(data);
 							break;
 						case "status":
+							if (data.legacy_capture_timing === true) this.legacyCaptureTiming = true;
 							this.onStatus(data);
 							break;
 						case "feedback_ack":
@@ -185,7 +188,7 @@ export class LiveHintsClient {
 	 * Configure the session and negotiate the audio protocol. The plain
 	 * `session_config` is sent first; only when its reply advertises
 	 * `pcm_stream_v2` does the client opt in and wait for the v2 ack. Without
-	 * an advertisement the legacy (v1) MediaRecorder path is used unchanged.
+	 * a stream advertisement the legacy (v1) MediaRecorder path is used.
 	 */
 	async startSession(
 		templateKey: string,
@@ -199,6 +202,7 @@ export class LiveHintsClient {
 			throw new LiveNegotiationError(String(reply.code ?? 'error'), String(reply.message ?? reply.code ?? 'error'));
 		}
 		if (!preferStream || !advertisesStream(reply)) {
+			this.legacyCaptureTiming = reply.legacy_capture_timing === true;
 			this.onStatus(reply);
 			return { kind: 'legacy' };
 		}
@@ -330,13 +334,16 @@ export class LiveHintsClient {
 		);
 	}
 
-	sendAudioChunk(audio: ArrayBuffer | Uint8Array, source: "mic" | "tab"): void {
+	sendAudioChunk(audio: ArrayBuffer | Uint8Array, source: "mic" | "tab", origin?: number): void {
 		if (!this.ws) return;
 		const bytes = audio instanceof Uint8Array ? audio : new Uint8Array(audio);
 		if (bytes.length === 0) return;
 		const framed = new Uint8Array(bytes.length + 1);
 		framed[0] = SOURCE_TAGS[source];
 		framed.set(bytes, 1);
+		if (this.legacyCaptureTiming && origin !== undefined) {
+			this.ws.send(JSON.stringify({ type: "legacy_capture_timing", source, origin }));
+		}
 		this.ws.send(framed);
 	}
 

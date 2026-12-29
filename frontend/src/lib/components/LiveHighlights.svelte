@@ -1,5 +1,6 @@
 <script lang="ts">
-	import type { LiveHighlight, TimedSegment } from '$lib/services/live-highlights';
+	import { highlightText, type LiveHighlight } from '$lib/services/live-highlights';
+	import type { LiveTranscriptSegment } from '$lib/services/live-stream-protocol';
 
 	let {
 		highlights,
@@ -14,7 +15,7 @@
 		highlights: LiveHighlight[];
 		activeInterval: number | null;
 		canMark: boolean;
-		segments: TimedSegment[];
+		segments: LiveTranscriptSegment[];
 		onpoint: () => void;
 		oninterval: () => void;
 		onlabel: (index: number, label: string) => void;
@@ -26,10 +27,6 @@
 		return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 	}
 
-	function nearbyText(mark: LiveHighlight): string | null {
-		const matching = segments.filter((segment) => segment.start <= (mark.end ?? mark.start) && segment.end >= mark.start);
-		return matching.length ? matching.map((segment) => segment.text).join(' ') : null;
-	}
 </script>
 
 <section class="highlights" aria-labelledby="live-highlights-title">
@@ -57,6 +54,7 @@
 	{#if highlights.length}
 		<ul class="highlight-list">
 			{#each highlights as mark, index}
+				{@const context = highlightText(segments, mark)}
 				<li class="highlight-row">
 					<div class="highlight-time">
 						{formatTime(mark.start)}{index === activeInterval ? ' — сейчас' : mark.end !== null ? ` — ${formatTime(mark.end)}` : ''}
@@ -64,8 +62,8 @@
 					<div class="highlight-detail">
 						<input class="input" type="text" maxlength="200" value={mark.label} aria-label={`Название отметки ${index + 1}`}
 							placeholder="Название отметки" oninput={(event) => onlabel(index, event.currentTarget.value)} />
-						{#if nearbyText(mark)}
-							<p class="highlight-context">{nearbyText(mark)}</p>
+						{#if context}
+							<p class="highlight-context">{context}</p>
 						{/if}
 					</div>
 					<button class="btn btn-secondary" type="button" onclick={() => onremove(index)} aria-label={`Удалить отметку ${index + 1}`}>Удалить</button>

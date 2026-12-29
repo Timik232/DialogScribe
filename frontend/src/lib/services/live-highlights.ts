@@ -10,46 +10,30 @@ export type TimedSegment = LiveTranscriptSegment & { start: number; end: number 
 
 export interface LiveSavePayload {
 	full_text: string;
-	segments: TimedSegment[];
+	segments: LiveTranscriptSegment[];
 	highlights: LiveHighlight[];
 	duration: number;
 }
 
-interface RecordingSpan {
-	wallStart: number;
-	wallEnd: number;
-	offset: number;
-}
-
-/** Monotonic capture time, with wall-clock spans for server timestamps. */
+/** Monotonic capture time, excluding pauses. */
 export class RecordingClock {
 	private elapsed = 0;
 	private startedAt: number | null = null;
-	private spans: RecordingSpan[] = [];
 
-	start(now: number, wallNow: number): void {
+	start(now: number): void {
 		if (this.startedAt !== null) return;
 		this.startedAt = now;
-		this.spans.push({ wallStart: wallNow, wallEnd: Infinity, offset: this.elapsed });
 	}
 
 	pause(now: number): void {
 		if (this.startedAt === null) return;
 		const duration = Math.max(0, now - this.startedAt);
 		this.elapsed += duration / 1000;
-		const span = this.spans[this.spans.length - 1];
-		span.wallEnd = span.wallStart + duration;
 		this.startedAt = null;
 	}
 
 	seconds(now: number): number {
 		return this.elapsed + (this.startedAt === null ? 0 : Math.max(0, now - this.startedAt) / 1000);
-	}
-
-	atWallTime(wallTime: number): number | null {
-		const span = this.spans.findLast((item) => wallTime >= item.wallStart);
-		if (!span) return null;
-		return span.offset + (Math.min(wallTime, span.wallEnd) - span.wallStart) / 1000;
 	}
 }
 
@@ -60,21 +44,25 @@ export function closeInterval(highlights: readonly LiveHighlight[], index: numbe
 	);
 }
 
-export function normalizeSegment(
-	segment: LiveTranscriptSegment,
-	clock: RecordingClock,
-	now: number,
-	sessionOffset: number
-): TimedSegment {
-	const timestamp = segment.timestamp;
-	const wallTime = timestamp > 100_000_000_000 ? timestamp : timestamp * 1000;
-	const relative = timestamp > 1_000_000_000 ? clock.atWallTime(wallTime) : sessionOffset + timestamp;
-	const fallback = Math.max(0, Math.min(clock.seconds(now), relative ?? clock.seconds(now)));
-	const start = typeof segment.start === 'number' && Number.isFinite(segment.start)
-		? Math.max(0, sessionOffset + segment.start) : fallback;
-	const end = typeof segment.end === 'number' && Number.isFinite(segment.end)
-		? Math.max(start, sessionOffset + segment.end) : start;
-	return { ...segment, start, end };
+function hasRange(segment: LiveTranscriptSegment): segment is TimedSegment {
+	const { start, end } = segment;
+	return typeof start === 'number' && Number.isFinite(start) && start >= 0
+		&& typeof end === 'number' && Number.isFinite(end) && end >= start;
+}
+
+export function normalizeSegment(segment: LiveTranscriptSegment, sessionOffset: number): LiveTranscriptSegment {
+	if (hasRange(segment) && (segment.end > segment.start || segment.covered_word_n !== undefined)) {
+		return { ...segment, start: sessionOffset + segment.start, end: sessionOffset + segment.end };
+	}
+	// Legacy timestamps are ASR receipt times, not evidence of captured speech.
+	const { start, end, ...untimed } = segment;
+	return untimed;
+}
+
+export function highlightText(segments: readonly LiveTranscriptSegment[], mark: LiveHighlight): string {
+	return segments.filter((segment) => hasRange(segment)
+		&& segment.start <= (mark.end ?? mark.start) && segment.end >= mark.start
+	).map((segment) => segment.text).join(' ');
 }
 
 /**
@@ -84,13 +72,15 @@ export function normalizeSegment(
  * that covers every segment and mark.
  */
 export function prepareSave(
-	segments: readonly TimedSegment[],
+	segments: readonly LiveTranscriptSegment[],
 	highlights: readonly LiveHighlight[],
 	activeInterval: number | null,
 	elapsed: number
 ): LiveSavePayload {
 	const closed = activeInterval === null ? [...highlights] : closeInterval(highlights, activeInterval, elapsed);
-	const ordered = [...segments].sort((a, b) => a.start - b.start);
-	const duration = Math.max(elapsed, ...closed.map((item) => item.end ?? item.start), ...ordered.map((item) => item.end));
+	const ordered = [...segments];
+	// Untimed text has no chronological sort key; preserve arrival order in a mixed save.
+	if (ordered.every(hasRange)) ordered.sort((a, b) => a.start - b.start);
+	const duration = Math.max(elapsed, ...closed.map((item) => item.end ?? item.start), ...ordered.map((item) => item.end ?? 0));
 	return { full_text: ordered.map((item) => item.text).join(' '), segments: ordered, highlights: closed, duration };
 }

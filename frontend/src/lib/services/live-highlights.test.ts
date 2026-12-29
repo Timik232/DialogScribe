@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
 	RecordingClock,
 	closeInterval,
+	highlightText,
 	normalizeSegment,
 	prepareSave,
 	type LiveHighlight,
@@ -11,23 +12,22 @@ import {
 
 test('recording clock excludes pauses and starts only when capture starts', () => {
 	const clock = new RecordingClock();
-	clock.start(1000, 100000);
+	clock.start(1000);
 	clock.pause(3500);
 	assert.equal(clock.seconds(12000), 2.5);
-	clock.start(13000, 112000);
+	clock.start(13000);
 	assert.equal(clock.seconds(14500), 4);
 	clock.pause(14500);
 	assert.equal(clock.seconds(25000), 4);
-	assert.equal(clock.atWallTime(113000), 3.5);
 });
 
 test('timing QA on pause: an interval spanning a pause closes at recorded time, not wall time', () => {
 	const clock = new RecordingClock();
-	clock.start(0, 1_000_000);
+	clock.start(0);
 	let highlights: LiveHighlight[] = [{ start: 2, end: null, label: '' }];
 	clock.pause(3000);
 	assert.equal(clock.seconds(13_000), 3, 'paused wall time is not recorded');
-	clock.start(13_000, 1_013_000);
+	clock.start(13_000);
 	highlights = closeInterval(highlights, 0, clock.seconds(14_000));
 	assert.deepEqual(highlights, [{ start: 2, end: 4, label: '' }], 'the close lands at 4s recorded, not 14s wall');
 });
@@ -38,28 +38,42 @@ test('intervals need end > start; a close at or before the start turns the mark 
 	assert.deepEqual(closeInterval([{ start: 2, end: null, label: 'a' }], 0, 1), [{ start: 2, end: null, label: 'a' }]);
 });
 
-test('segment normalization retains wire fields and maps wall-clock timestamps', () => {
-	const clock = new RecordingClock();
-	clock.start(1000, 1700000000000);
-	clock.pause(6000);
-	clock.start(10000, 1700000009000);
+test('legacy ASR arrival time is not a capture range', () => {
 	const segment = normalizeSegment(
 		{ text: 'текст', speaker: 'user', timestamp: 1700000010, source: 1 },
-		clock, 11000, 0
+		0
 	);
 	assert.deepEqual(segment, {
-		text: 'текст', speaker: 'user', timestamp: 1700000010, source: 1, start: 6, end: 6
+		text: 'текст', speaker: 'user', timestamp: 1700000010, source: 1
 	});
+	assert.deepEqual(prepareSave([segment], [], null, 6).segments, [segment]);
 });
 
-test('relative segment times receive the session offset', () => {
-	const clock = new RecordingClock();
+test('legacy capture ranges receive the session offset regardless of ASR delay', () => {
 	const segment = normalizeSegment(
-		{ text: 'текст', speaker: 'opponent', timestamp: 1.5, start: 1, end: 2 },
-		clock, 0, 8
+		{ text: 'текст', speaker: 'opponent', timestamp: 1700000010, start: 1, end: 2 },
+		8
 	);
 	assert.equal(segment.start, 9);
 	assert.equal(segment.end, 10);
+});
+
+test('marks match late transcripts at recorded time on both sides of a pause', () => {
+	const clock = new RecordingClock();
+	clock.start(0);
+	const point: LiveHighlight = { start: clock.seconds(2000), end: null, label: '' };
+	clock.pause(3000);
+	clock.start(13000);
+	const resumedOrigin = clock.seconds(13000);
+	const interval = { start: clock.seconds(13500), end: clock.seconds(14000), label: '' };
+	const utterances = [
+		normalizeSegment({ text: 'untimed', speaker: 'user', timestamp: 1700000030 }, 0),
+		normalizeSegment({ text: 'before', speaker: 'user', timestamp: 1700000031, start: 1, end: 2.5 }, 0),
+		normalizeSegment({ text: 'after', speaker: 'opponent', timestamp: 1700000032, start: resumedOrigin, end: resumedOrigin + 1.5 }, 0)
+	];
+	assert.equal(highlightText(utterances, point), 'before');
+	assert.equal(highlightText(utterances, interval), 'after');
+	assert.equal(highlightText(utterances, { start: 13.5, end: null, label: '' }), '');
 });
 
 const mic = (start: number, text: string): TimedSegment => ({ text, speaker: 'user', timestamp: start, start, end: start + 1 });

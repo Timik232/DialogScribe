@@ -61,6 +61,30 @@ def _live_hints_ffmpeg_path() -> str:
     return shutil.which("ffmpeg") or "ffmpeg"
 
 
+def _decoded_audio_range(framecrc: bytearray) -> tuple[float, float] | None:
+    """Media timestamps of the decoded PCM, not time spent processing it."""
+    lines = framecrc.splitlines()
+    if b"#tb 0: 1/16000" not in lines:
+        return None
+    start = end = None
+    for line in lines:
+        if line.startswith(b"#") or not line:
+            continue
+        fields = line.split(b",")
+        if len(fields) < 4:
+            return None
+        try:
+            pts, duration = int(fields[2]), int(fields[3])
+        except ValueError:
+            return None
+        if duration <= 0 or (end is not None and abs(pts - end) > 16):
+            return None  # a discontinuous window has no single capture range
+        if start is None:
+            start = max(pts, 0)
+        end = pts + duration
+    return (start / 16_000, end / 16_000) if start is not None and end is not None and end > start else None
+
+
 @dataclass(frozen=True)
 class LiveHintsBounds:
     """Env-tunable bounds for one live-hints session (queues, caps, policy).
@@ -248,10 +272,26 @@ class AudioAdapter:
         Raises:
             ASRError: If transcription via ASR service fails.
         """
+        text, _ = await self._process_chunk(raw_bytes, source)
+        return text
+
+    async def process_timed_chunk_bytes(
+        self, raw_bytes: bytes, source: str
+    ) -> tuple[str, tuple[float, float] | None]:
+        """Return text plus the media range relative to this WebM recorder."""
+        return await self._process_chunk(raw_bytes, source, timed=True)
+
+    async def _process_chunk(
+        self, raw_bytes: bytes, source: str, *, timed: bool = False
+    ) -> tuple[str, tuple[float, float] | None]:
         try:
-            wav_bytes = await asyncio.to_thread(self._decode_to_wav, raw_bytes)
+            frame_timing = bytearray() if timed else None
+            if frame_timing is None:
+                wav_bytes = await asyncio.to_thread(self._decode_to_wav, raw_bytes)
+            else:
+                wav_bytes = await asyncio.to_thread(self._decode_to_wav, raw_bytes, frame_timing)
             if wav_bytes is None:
-                return ""
+                return "", None
             verdict = self._check_wav(wav_bytes)
             if verdict == "invalid":
                 self.invalid_chunks += 1
@@ -263,13 +303,13 @@ class AudioAdapter:
                         "(bytes=%d, cap=%.0fs), total invalid=%d",
                         len(wav_bytes), self.max_chunk_seconds, self.invalid_chunks,
                     )
-                return ""
+                return "", None
             if verdict == "silent":
-                return ""
+                return "", None
             transcription = await self._asr_client.transcribe_raw(
                 wav_bytes, "audio.wav"
             )
-            return transcription if transcription else ""
+            return transcription or "", _decoded_audio_range(frame_timing) if frame_timing else None
         except ASRError:
             raise
         except Exception as exc:
@@ -298,7 +338,7 @@ class AudioAdapter:
             return "silent"
         return "ok"
 
-    def _decode_to_wav(self, raw_bytes: bytes) -> bytes | None:
+    def _decode_to_wav(self, raw_bytes: bytes, frame_timing: bytearray | None = None) -> bytes | None:
         """Sync worker-thread body: ffmpeg WebM → WAV bytes.
 
         Returns None when ffmpeg cannot decode the chunk (silence / garbage);
@@ -315,10 +355,18 @@ class AudioAdapter:
 
             fd2, tmp_wav = tempfile.mkstemp(suffix=".wav")
             os.close(fd2)
+            # WAV is unchanged; the optional second output retains the original
+            # PTS (including the offset of later MediaRecorder WebM fragments).
+            input_options = ["-copyts"] if frame_timing is not None else []
+            timing_output = (
+                ["-map", "0:a:0", "-ar", "16000", "-ac", "1", "-f", "framecrc", "pipe:1"]
+                if frame_timing is not None else []
+            )
             result = _run_subprocess(
                 [
                     _live_hints_ffmpeg_path(),
                     "-y",
+                    *input_options,
                     "-i",
                     tmp_webm,
                     "-ar",
@@ -326,6 +374,7 @@ class AudioAdapter:
                     "-ac",
                     "1",
                     tmp_wav,
+                    *timing_output,
                 ],
                 timeout=LIVE_HINTS_FFMPEG_TIMEOUT_SECONDS,
                 check=False,
@@ -335,6 +384,8 @@ class AudioAdapter:
                 logger.debug("ffmpeg skipped chunk (rc=%d): %s", result.returncode, result.stderr.decode(errors="replace")[:200])
                 return None
 
+            if frame_timing is not None:
+                frame_timing.extend(result.stdout)
             with open(tmp_wav, "rb") as f:
                 return f.read()
         finally:
