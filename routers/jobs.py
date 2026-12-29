@@ -3,6 +3,7 @@
 ``POST /api/jobs``        upload + create, returns immediately with a job id
 ``GET /api/jobs``        the user's jobs (active first, recent history)
 ``GET /api/jobs/{id}``   status/progress/result for polling
+``POST /api/jobs/{id}/retry`` resume a retained ASR failure
 ``DELETE /api/jobs/{id}`` cancel
 
 The mobile-UX contract (docs/design/background-jobs.md): the client may
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gigaam_transcriber.auth import get_current_user
 from gigaam_transcriber.database import get_db
 from gigaam_transcriber.jobs import (
+    JobNotRetryableError,
     _validate_upload_filename,
     cancel_job,
     create_job,
@@ -31,6 +33,8 @@ from gigaam_transcriber.jobs import (
     job_status_payload,
     launch_job,
     list_jobs,
+    new_job_id,
+    retry_job,
 )
 from gigaam_transcriber.limits import check_limit
 from gigaam_transcriber.models import User
@@ -98,51 +102,43 @@ async def submit_job(
     # spool_upload validates the extension against the shared allowlist and
     # streams to a size-bounded 0600 tempfile; we then move it into the job
     # store (data volume) so it survives the request and any client
-    # disconnect. Its finally-unlink becomes a no-op after os.replace.
+    # disconnect. Publish the job only after its durable input is in place.
     try:
         with spool_upload(file) as tmp_path:
             size = os.path.getsize(tmp_path)
             params = _clean_params(diarization_mode, language, denoise, None)
-            job = await create_job(
-                user.id,
-                input_path=str(tmp_path),
-                input_filename=filename,
-                input_size_bytes=size,
-                params=params,
-            )
-            final_path = job_input_path(job.id, filename)
+            job_id = new_job_id()
+            final_path = job_input_path(job_id, filename)
             # shutil.move, not os.replace: the spool tempfile lives on the
             # container's overlay fs while the job store is a bind mount —
             # os.replace fails with EXDEV there (verified on prod).
-            shutil.move(tmp_path, final_path)
+            try:
+                shutil.move(tmp_path, final_path)
+            except OSError:
+                final_path.unlink(missing_ok=True)
+                raise
     except HTTPException:
         raise
     except OSError as exc:
         logger.exception("Job input storage failed")
         raise HTTPException(status_code=503, detail="Temporary storage unavailable") from exc
 
-    job = await _update_input_path(job.id, str(final_path))
-
+    try:
+        job = await create_job(
+            user.id,
+            job_id=job_id,
+            input_path=str(final_path),
+            input_filename=filename,
+            input_size_bytes=size,
+            params=params,
+        )
+    except Exception:
+        # A dropped commit acknowledgement need not imply a rollback.
+        if await get_job(job_id, user.id) is None:
+            final_path.unlink(missing_ok=True)
+        raise
     await launch_job(job, request.app.state.transcriber)
     return job_status_payload(job)
-
-
-async def _update_input_path(job_id: str, new_path: str):
-    from sqlalchemy import select
-
-    from gigaam_transcriber.database import async_session_factory
-    from gigaam_transcriber.models import TranscriptionJob
-
-    async with async_session_factory() as db:
-        obj = (
-            await db.execute(
-                select(TranscriptionJob).where(TranscriptionJob.id == job_id)
-            )
-        ).scalar_one_or_none()
-        obj.input_path = new_path
-        await db.commit()
-        await db.refresh(obj)
-        return obj
 
 
 @router.get("")
@@ -174,3 +170,18 @@ async def cancel_user_job(
     if payload.get("error") == "not_found":
         raise HTTPException(status_code=404, detail="Job not found")
     return payload
+
+
+@router.post("/{job_id}/retry", status_code=202)
+async def retry_user_job(
+    job_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        job = await retry_job(job_id, user.id, request.app.state.transcriber)
+    except JobNotRetryableError as exc:
+        raise HTTPException(status_code=409, detail="Job is not retryable") from exc
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job_status_payload(job)

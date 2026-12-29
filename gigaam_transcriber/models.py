@@ -144,6 +144,20 @@ class SavedTranscription(Base):
 # NOTE: the meeting_prep_plans table (migration 007) has no ORM mapping —
 # meeting-prep results are computed per request and never persisted.
 
+class TranscriptionCheckpoint(Base):
+    """Private plan (-1) and acknowledged ASR pieces (0..n-1)."""
+
+    __tablename__ = "transcription_checkpoints"
+    __table_args__ = (UniqueConstraint("job_id", "part", name="uq_checkpoint_job_part"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    job_id: Mapped[str] = mapped_column(
+        ForeignKey("transcription_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    part: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 class TranscriptionJob(Base):
     """Server-side background transcription job (docs/design/background-jobs.md).
 

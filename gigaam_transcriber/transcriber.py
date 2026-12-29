@@ -22,7 +22,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .asr_provider import get_asr_provider
 from .audio_processor import AudioProcessor
@@ -47,6 +47,9 @@ from .exceptions import (
 from .formatters import save_result
 from .segment_merger import MergeConfig, SegmentMerger
 from .segmentation import hybrid_speech_segments
+
+if TYPE_CHECKING:
+    from .checkpoints import JobCheckpoint
 
 logger = logging.getLogger(__name__)
 
@@ -149,8 +152,9 @@ class _ProviderSession:
       swallows provider close errors so the original error survives.
     """
 
-    def __init__(self, provider: Any) -> None:
+    def __init__(self, provider: Any, checkpoint: JobCheckpoint | None = None) -> None:
         self._provider = provider
+        self.checkpoint = checkpoint
         self._is_async = inspect.iscoroutinefunction(getattr(provider, "transcribe", None))
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
@@ -228,19 +232,26 @@ class _ProviderSession:
         method = getattr(self._provider, method_name)
         semaphore = asyncio.Semaphore(limit)
 
-        async def _one(args: tuple[Any, ...]) -> Any:
+        async def _one(index: int, args: tuple[Any, ...]) -> Any:
             async with semaphore:
                 if self._cancelled.is_set():
                     raise asyncio.CancelledError()
                 try:
-                    return await method(*args, **kwargs)
+                    if self.checkpoint is not None:
+                        if index in self.checkpoint.texts:
+                            return self.checkpoint.texts[index]
+                        await self.checkpoint.before_request()
+                    text = await method(*args, **kwargs)
+                    if self.checkpoint is not None:
+                        await self.checkpoint.record(index, text)
+                    return text
                 except BaseException:
                     # Set before the async-with releases the semaphore slot, so
                     # whichever queued chunk acquires next observes the flag.
                     self._cancelled.set()
                     raise
 
-        tasks = [asyncio.create_task(_one(args)) for args in arg_sets]
+        tasks = [asyncio.create_task(_one(i, args)) for i, args in enumerate(arg_sets)]
         try:
             return list(await asyncio.gather(*tasks))
         except BaseException:
@@ -468,6 +479,34 @@ class GigaAMTranscriber:
             "(ожидается none/pyannote/hybrid/segments)"
         )
 
+    def _job_turns(
+        self, path: Path, requested: DiarizationMode, checkpoint: JobCheckpoint,
+        options: dict[str, Any],
+    ) -> list[SpeakerSegment]:
+        """Only jobs can report a change of mode to the caller."""
+        modes: list[DiarizationMode] = [requested]
+        if requested == "pyannote":
+            modes.append("hybrid")
+        for mode in modes:
+            checkpoint.stage("diarizing", 0.1)
+            if mode == "pyannote" and not self.hf_token:
+                logger.warning("pyannote: отсутствует HF_TOKEN, переход на Hybrid")
+                continue
+            try:
+                turns = self._get_speaker_segments(path, mode=mode, **options)
+            except (DiarizationError, RuntimeError, OSError, ValueError, ImportError) as exc:
+                logger.warning("Разметка %s недоступна: %s", mode, type(exc).__name__)
+                continue
+            if turns:
+                if mode != requested:
+                    checkpoint.public.update(
+                        effective_mode=mode,
+                        warning="Расширенная диаризация недоступна. Использована простая (Hybrid).",
+                    )
+                return turns
+            logger.warning("Разметка %s не нашла речи", mode)
+        return []
+
     def transcribe(
         self,
         input_path: Union[str, Path],
@@ -482,17 +521,20 @@ class GigaAMTranscriber:
         min_segment_gap: float = 0.5,
         denoise: str = "none",
         provider_preference: Optional[str] = None,
+        checkpoint: JobCheckpoint | None = None,
     ) -> TranscriptionResult:
         """Универсальный метод транскрипции аудио/видео."""
         input_path = Path(input_path)
         start_time = time.time()
 
         self._validate_input(input_path)
+        if checkpoint is not None:
+            checkpoint.restore()
         logger.info("Начало транскрипции: %s", input_path)
 
         # «segments» (таймкоды фраз без спикеров) HF_TOKEN не нужен: веса VAD
         # лежат в репозитории, эмбеддинги и кластеризация не запускаются.
-        if diarization in ("pyannote", "hybrid") and self.hf_token is None:
+        if checkpoint is None and diarization in ("pyannote", "hybrid") and self.hf_token is None:
             warnings.warn(
                 "HF_TOKEN не установлен, диаризация будет пропущена. "
                 "Установите переменную окружения HF_TOKEN для диаризации."
@@ -506,7 +548,7 @@ class GigaAMTranscriber:
         }
 
         provider = get_asr_provider(provider_preference)
-        with _ProviderSession(provider) as session, _TRANSCRIPTION_LIMITER.slot():
+        with _ProviderSession(provider, checkpoint) as session, _TRANSCRIPTION_LIMITER.slot():
             if self.audio_processor.is_video_file(input_path):
                 result = self._transcribe_video(
                     input_path,
@@ -585,15 +627,24 @@ class GigaAMTranscriber:
                 return [TranscriptionSegment(text=text, start=0.0, end=duration)]
 
             segments: List[TranscriptionSegment]
+            checkpoint = session.checkpoint
+            plan = checkpoint.plan if checkpoint is not None else None
+            if plan is not None:
+                diarization = plan["public"]["effective_mode"]
+            elif checkpoint is not None:
+                checkpoint.public["effective_mode"] = diarization
             synthetic_whole_file = diarization == "none"
             if synthetic_whole_file:
                 segments = whole_file_segments()
             else:
-                speaker_segments = self._get_speaker_segments(
-                    working_audio,
-                    mode=diarization,
-                    **diarization_kwargs,
-                )
+                if plan is not None:
+                    speaker_segments = [SpeakerSegment(**turn) for turn in plan["turns"]]
+                elif checkpoint is not None:
+                    speaker_segments = self._job_turns(working_audio, diarization, checkpoint, diarization_kwargs)
+                else:
+                    speaker_segments = self._get_speaker_segments(
+                        working_audio, mode=diarization, **diarization_kwargs,
+                    )
                 segments = self._transcribe_segments(
                     working_audio,
                     session=session,
@@ -602,17 +653,23 @@ class GigaAMTranscriber:
                     language=language,
                 )
                 if not segments:
-                    if diarization != "segments":
+                    if diarization != "segments" and checkpoint is None:
                         raise EmptyAudioError(str(audio_path))
                     # Сегментатор не нашёл речи (тихая запись) либо ASR не распознал
                     # ни одной вырезанной фразы: файл уходит в сплошную транскрипцию,
                     # а не в пустой результат. Текст будет, таймкодов фраз не будет.
                     logger.warning(
-                        "Режим «segments»: %s в %s — файл транскрибируется целиком, без таймкодов фраз",
+                        "Режим %s: %s в %s — файл транскрибируется целиком, без таймкодов фраз",
+                        diarization,
                         "сегментатор не нашёл речи" if not speaker_segments
                         else "ASR вернул пустой текст для всех фраз",
                         working_audio.name,
                     )
+                    if checkpoint is not None:
+                        checkpoint.public.update(
+                            effective_mode="none", speaker_count=0,
+                            warning="Не удалось распознать речь по фразам. Текст без спикеров и таймкодов.",
+                        )
                     segments = whole_file_segments()
                     synthetic_whole_file = True
 
@@ -648,10 +705,15 @@ class GigaAMTranscriber:
             "diarization": False,
             "denoise": denoise not in ("none", "", None),
         }
+        if session.checkpoint is not None:
+            asr_kwargs["checkpoint"] = session.checkpoint
         if duration >= self.chunk_threshold:
             return self._transcribe_chunked(
                 working_audio, duration, session=session, **asr_kwargs,
             )
+        if session.checkpoint is not None:
+            session.checkpoint.begin({"kind": "whole", "layout": [[0, duration]]}, 1)
+            return session.gather("transcribe", [(str(working_audio),)], kwargs=asr_kwargs)[0].strip()
         return session.call(
             "transcribe", str(working_audio), **asr_kwargs,
         ).strip()
@@ -675,6 +737,9 @@ class GigaAMTranscriber:
         if not speaker_segments:
             # Пустой список не уходит провайдеру: ASR нечего распознавать.
             return []
+        checkpoint = session.checkpoint
+        turns = [{"start": float(s.start), "end": float(s.end), "speaker": s.speaker}
+                 for s in speaker_segments] if checkpoint is not None else []
         merger = SegmentMerger(MergeConfig(min_presplit_duration=1.0))
         if not keep_boundaries:
             speaker_segments = merger.merge_speaker_segments(speaker_segments)
@@ -686,9 +751,13 @@ class GigaAMTranscriber:
         segment_dicts, group_sizes = self._split_oversized_segments(
             segment_dicts, self.chunk_duration,
         )
+        if checkpoint is not None:
+            checkpoint.public["speaker_count"] = len({s.speaker for s in speaker_segments if s.speaker})
+            checkpoint.begin({"kind": "segments", "turns": turns, "layout": segment_dicts}, len(segment_dicts))
         api_segments = session.call(
             "transcribe_segments", str(working_audio), segment_dicts,
             language=language,
+            **({"checkpoint": checkpoint} if checkpoint is not None else {}),
         )
         return [
             seg
@@ -774,6 +843,9 @@ class GigaAMTranscriber:
         )
         chunk_files = [chunk[0] for chunk in chunks]
         try:
+            if session.checkpoint is not None:
+                layout = [[start, length] for _, start, length in chunks]
+                session.checkpoint.begin({"kind": "whole", "layout": layout}, len(chunks))
             texts = session.gather(
                 "transcribe",
                 [(str(path),) for path in chunk_files],

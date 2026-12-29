@@ -216,6 +216,7 @@ class DiarizationManager:
         """
         self.hf_token = hf_token or os.getenv("HF_TOKEN")
         self.device = self._resolve_device(device)
+        self._allow_cpu_retry = device == "auto" and self.device == "cuda"
         logger.info("Диаризация pyannote: устройство %s", self.device)
         self.min_speakers = min_speakers
         self.max_speakers = max_speakers
@@ -469,8 +470,20 @@ class DiarizationManager:
             
             return segments
             
+        except DiarizationError:
+            raise
         except Exception as e:
-            raise DiarizationError(f"Ошибка при диаризации: {e}", cause=e)
+            if not self._allow_cpu_retry:
+                raise DiarizationError(f"Ошибка при диаризации: {e}", cause=e) from e
+            import torch
+            if not isinstance(e, torch.cuda.OutOfMemoryError):
+                raise DiarizationError(f"Ошибка при диаризации: {e}", cause=e) from e
+
+        # Leave the exception scope before loading another model. Never move
+        # the shared CUDA pipeline underneath a concurrent request.
+        logger.warning("pyannote: недостаточно видеопамяти, повтор на CPU")
+        cpu = DiarizationManager(hf_token=self.hf_token, device="cpu", dtype=self.dtype)
+        return cpu.diarize(audio_path, num_speakers, min_speakers, max_speakers)
     
     def _rename_speakers(
         self, 
