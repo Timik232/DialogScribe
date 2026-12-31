@@ -1,11 +1,12 @@
 import os
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from alembic import context
 from gigaam_transcriber.database import Base
+from gigaam_transcriber.migration_connection import migration_connection
 from gigaam_transcriber.models import *  # noqa: F401,F403
 
 config = context.config
@@ -43,9 +44,14 @@ async def run_async_migrations() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+    try:
+        connection = await migration_connection(connectable)
+        try:
+            await connection.run_sync(do_run_migrations)
+        finally:
+            await connection.close()
+    finally:
+        await connectable.dispose()
 
 
 def run_migrations_online() -> None:
