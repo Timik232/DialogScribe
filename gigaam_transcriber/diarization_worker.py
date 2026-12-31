@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import socketserver
 import stat
@@ -12,6 +13,74 @@ from pathlib import Path
 from .diarization_rpc import COUNTS, MAX_AUDIO, frame, intervals, receive
 
 log = logging.getLogger(__name__)
+
+
+def _serve_model(pipe, infer):
+    if infer is None:
+        from .transcriber import GigaAMTranscriber
+
+        infer = GigaAMTranscriber()._get_speaker_segments
+    with pipe:
+        while True:
+            pipe.send("ready")
+            try:
+                path, options = pipe.recv()
+            except EOFError:
+                return
+            try:
+                turns = infer(path, **options)
+            except Exception as exc:
+                log.warning("Model failed: %s", type(exc).__name__)
+                turns = None
+            pipe.send(turns)
+
+
+class Inference:
+    """Keep CUDA warm in a replaceable child; the listener owns the temporary WAV."""
+
+    def __init__(self, infer=None, *, timeout=900, context=None):
+        self.context = context or multiprocessing.get_context("spawn")
+        self.infer = infer
+        self.timeout = timeout
+        self.child = None
+
+    def _stop(self):
+        if self.child is not None:
+            self.pipe.close()
+            if self.child.is_alive():
+                self.child.kill()
+            self.child.join(timeout=5)
+            if self.child.is_alive():
+                raise SystemExit("Cannot reap model process")
+            self.child.close()
+            self.child = None
+
+    def __call__(self, path, **options):
+        if self.child is None:
+            self.pipe, remote = self.context.Pipe()
+            child = self.context.Process(target=_serve_model, args=(remote, self.infer))
+            child.start()
+            remote.close()
+            self.child = child
+        try:
+            if not self.pipe.poll(60) or self.pipe.recv() != "ready":
+                raise TimeoutError("Model process failed to start")
+            self.pipe.send((path, options))
+            if not self.pipe.poll(self.timeout):
+                raise TimeoutError("Inference deadline exceeded")
+            turns = self.pipe.recv()
+        except (OSError, EOFError):
+            self._stop()
+            raise
+        if turns is None:
+            raise RuntimeError("Model inference failed")
+        return turns
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._stop()
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -69,8 +138,6 @@ class Worker(socketserver.UnixStreamServer):
 def main():
     import torch
 
-    from .transcriber import GigaAMTranscriber
-
     if os.getenv("DIARIZATION_SOCKET") or not torch.cuda.is_available():
         raise SystemExit("Local CUDA worker required")
     address = Path(os.environ["DIARIZATION_LISTEN"])
@@ -87,8 +154,8 @@ def main():
                 address.unlink()
             else:
                 raise SystemExit("Worker already running")
-    with GigaAMTranscriber() as transcriber:
-        with Worker(str(address), transcriber._get_speaker_segments) as server:
+    with Inference() as infer:
+        with Worker(str(address), infer) as server:
             server.serve_forever()
 
 

@@ -1,3 +1,4 @@
+import multiprocessing
 import socket
 import subprocess
 import threading
@@ -11,6 +12,22 @@ from gigaam_transcriber import GigaAMTranscriber, SpeakerSegment
 from gigaam_transcriber.exceptions import DiarizationError
 
 WAV = Path(__file__).parent / "fixtures" / "vad_speech_4s.wav"
+
+
+def _blocking_inference(path, mode):
+    if mode == "hang":
+        threading.Event().wait()
+    return [SpeakerSegment(0, 1, "A")]
+
+
+def test_stalled_inference_is_replaced():
+    from gigaam_transcriber.diarization_worker import Inference
+
+    with Inference(_blocking_inference, timeout=1, context=multiprocessing.get_context("spawn")) as infer:
+        with pytest.raises(TimeoutError):
+            infer(WAV, mode="hang")
+        infer.timeout = 20
+        assert infer(WAV, mode="hybrid") == [SpeakerSegment(0, 1, "A")]
 
 
 def test_rf64_is_normalized_for_remote_inference(tmp_path, monkeypatch):
