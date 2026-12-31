@@ -334,6 +334,7 @@ class GigaAMTranscriber:
         self.asr_model = asr_model or os.getenv("LITELLM_MODEL", "gigaamv3-generation")
         _ = proxy  # сохранён для совместимости подписи; прокси больше не используется
         self.hf_token = hf_token or os.getenv("HF_TOKEN")
+        self.diarization_socket = os.getenv("DIARIZATION_SOCKET", "").strip()
         self.cache_dir = (
             Path(cache_dir) if cache_dir else Path.home() / ".cache" / "gigaam_transcriber"
         )
@@ -436,7 +437,11 @@ class GigaAMTranscriber:
             return temp_audio, temp_audio
 
         info = self.audio_processor.get_media_info(audio_path)
-        if info.get("sample_rate") != 16000 or info.get("channels") != 1:
+        if (
+            info.get("sample_rate") != 16000
+            or info.get("channels") != 1
+            or (self.diarization_socket and info.get("codec") != "pcm_s16le")
+        ):
             temp_audio = self.audio_processor.normalize(audio_path, denoise=denoise)
             return temp_audio, temp_audio
 
@@ -450,6 +455,11 @@ class GigaAMTranscriber:
         **kwargs: Any,
     ) -> List[SpeakerSegment]:
         """Получить сегменты спикеров для выбранного режима диаризации."""
+        if self.diarization_socket and mode in ("pyannote", "hybrid", "segments"):
+            from .diarization_rpc import request_turns
+
+            return request_turns(self.diarization_socket, audio_path, mode, base_segments, kwargs)
+
         if mode == "pyannote":
             return self.diarization_manager.diarize(audio_path, **kwargs)
 
@@ -489,7 +499,7 @@ class GigaAMTranscriber:
             modes.append("hybrid")
         for mode in modes:
             checkpoint.stage("diarizing", 0.1)
-            if mode == "pyannote" and not self.hf_token:
+            if mode == "pyannote" and not (self.hf_token or self.diarization_socket):
                 logger.warning("pyannote: отсутствует HF_TOKEN, переход на Hybrid")
                 continue
             try:
@@ -534,7 +544,8 @@ class GigaAMTranscriber:
 
         # «segments» (таймкоды фраз без спикеров) HF_TOKEN не нужен: веса VAD
         # лежат в репозитории, эмбеддинги и кластеризация не запускаются.
-        if checkpoint is None and diarization in ("pyannote", "hybrid") and self.hf_token is None:
+        if (checkpoint is None and diarization in ("pyannote", "hybrid")
+                and not (self.hf_token or self.diarization_socket)):
             warnings.warn(
                 "HF_TOKEN не установлен, диаризация будет пропущена. "
                 "Установите переменную окружения HF_TOKEN для диаризации."
