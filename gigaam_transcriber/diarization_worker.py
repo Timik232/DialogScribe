@@ -4,15 +4,31 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import signal
 import socketserver
 import stat
 import tempfile
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 
 from .diarization_rpc import COUNTS, MAX_AUDIO, frame, intervals, receive
 
 log = logging.getLogger(__name__)
+
+
+@contextmanager
+def stop_on_term():
+    """Unwind the listener and reap the CUDA child on container stop."""
+    def stop(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(0)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def _serve_model(pipe, infer):
@@ -59,9 +75,13 @@ class Inference:
         if self.child is None:
             self.pipe, remote = self.context.Pipe()
             child = self.context.Process(target=_serve_model, args=(remote, self.infer))
-            child.start()
-            remote.close()
             self.child = child
+            try:
+                child.start()
+            finally:
+                remote.close()
+                if child.pid is None:
+                    self.child = None
         try:
             if not self.pipe.poll(60) or self.pipe.recv() != "ready":
                 raise TimeoutError("Model process failed to start")
@@ -154,7 +174,7 @@ def main():
                 address.unlink()
             else:
                 raise SystemExit("Worker already running")
-    with Inference() as infer:
+    with stop_on_term(), Inference() as infer:
         with Worker(str(address), infer) as server:
             server.serve_forever()
 

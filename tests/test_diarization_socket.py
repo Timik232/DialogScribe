@@ -1,4 +1,6 @@
 import multiprocessing
+import os
+import signal
 import socket
 import subprocess
 import threading
@@ -18,6 +20,39 @@ def _blocking_inference(path, mode):
     if mode == "hang":
         threading.Event().wait()
     return [SpeakerSegment(0, 1, "A")]
+
+
+def _hold_job(channel, **options):
+    channel.send(os.getpid())
+    threading.Event().wait()
+
+
+def _run_listener(channel):
+    from gigaam_transcriber.diarization_worker import Inference, stop_on_term
+
+    with stop_on_term(), Inference(_hold_job) as infer:
+        infer(channel)
+
+
+def test_sigterm_reaps_inflight_child():
+    context = multiprocessing.get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    listener = context.Process(target=_run_listener, args=(send,))
+    listener.start()
+    send.close()
+    try:
+        assert receive.poll(20)
+        pid = receive.recv()
+        os.kill(listener.pid, signal.SIGTERM)
+        listener.join(8)
+        assert listener.exitcode == 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        receive.close()
+        if listener.is_alive():
+            listener.kill()
+            listener.join(5)
 
 
 def test_stalled_inference_is_replaced():
