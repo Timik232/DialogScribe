@@ -429,7 +429,9 @@ class GigaAMTranscriber:
         if not self.audio_processor.is_supported_file(path):
             raise UnsupportedFormatError(path.suffix)
 
-    def _prepare_audio(self, audio_path: Path, denoise: str = "none") -> tuple[Path, Optional[Path]]:
+    def _prepare_audio(
+        self, audio_path: Path, denoise: str = "none", *, needs_turns: bool = True
+    ) -> tuple[Path, Optional[Path]]:
         temp_audio: Optional[Path] = None
 
         if audio_path.suffix.lower() != ".wav":
@@ -437,11 +439,19 @@ class GigaAMTranscriber:
             return temp_audio, temp_audio
 
         info = self.audio_processor.get_media_info(audio_path)
-        if (
-            info.get("sample_rate") != 16000
-            or info.get("channels") != 1
-            or (self.diarization_socket and info.get("codec") != "pcm_s16le")
-        ):
+        convert = info.get("sample_rate") != 16000 or info.get("channels") != 1
+        if self.diarization_socket and needs_turns and not convert:
+            import wave
+
+            # FFprobe reports the same codec for RIFF and RF64; check the worker's reader.
+            convert = info.get("codec") != "pcm_s16le"
+            if not convert:
+                try:
+                    with wave.open(str(audio_path), "rb"):
+                        pass
+                except (wave.Error, EOFError):
+                    convert = True
+        if convert:
             temp_audio = self.audio_processor.normalize(audio_path, denoise=denoise)
             return temp_audio, temp_audio
 
@@ -624,7 +634,11 @@ class GigaAMTranscriber:
         """Внутренний метод транскрипции аудио через ASR провайдер."""
         temp_audio: Optional[Path] = None
         try:
-            working_audio, temp_audio = self._prepare_audio(audio_path, denoise=denoise)
+            checkpoint = session.checkpoint
+            plan = checkpoint.plan if checkpoint is not None else None
+            working_audio, temp_audio = self._prepare_audio(
+                audio_path, denoise=denoise, needs_turns=plan is None and diarization != "none"
+            )
             duration = self.audio_processor.get_duration(working_audio)
 
             def whole_file_segments() -> List[TranscriptionSegment]:
@@ -638,8 +652,6 @@ class GigaAMTranscriber:
                 return [TranscriptionSegment(text=text, start=0.0, end=duration)]
 
             segments: List[TranscriptionSegment]
-            checkpoint = session.checkpoint
-            plan = checkpoint.plan if checkpoint is not None else None
             if plan is not None:
                 diarization = plan["public"]["effective_mode"]
             elif checkpoint is not None:

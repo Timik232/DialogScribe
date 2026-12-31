@@ -1,5 +1,7 @@
 import socket
+import subprocess
 import threading
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,6 +11,25 @@ from gigaam_transcriber import GigaAMTranscriber, SpeakerSegment
 from gigaam_transcriber.exceptions import DiarizationError
 
 WAV = Path(__file__).parent / "fixtures" / "vad_speech_4s.wav"
+
+
+def test_rf64_is_normalized_for_remote_inference(tmp_path, monkeypatch):
+    source = tmp_path / "rf64.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(WAV), "-rf64", "always", str(source)],
+        check=True,
+    )
+    assert source.read_bytes()[:4] == b"RF64"
+    monkeypatch.setenv("DIARIZATION_SOCKET", str(tmp_path / "gpu.sock"))
+    transcriber = GigaAMTranscriber(cache_dir=tmp_path)
+    assert transcriber._prepare_audio(source, needs_turns=False) == (source, None)
+    path, temporary = transcriber._prepare_audio(source)
+    try:
+        with wave.open(str(path)) as audio, wave.open(str(WAV)) as reference:
+            assert audio.readframes(audio.getnframes()) == reference.readframes(reference.getnframes())
+    finally:
+        if temporary is not None:
+            temporary.unlink()
 
 
 def test_remote_float_wav_needs_pcm(tmp_path, monkeypatch):
