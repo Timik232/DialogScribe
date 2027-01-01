@@ -1,8 +1,12 @@
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -206,3 +210,136 @@ def test_invalid_scope_never_falls_back_to_all_meetings(library, scope):
     response = c.post(CHAT, json={"question": "Какие были встречи?", **scope})
     assert response.status_code == 422
     llm.call.assert_not_called()
+
+
+def test_semantic_match_survives_lexical_noise_but_not_edits(
+    library, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, llm = library
+    question = {"question": "Финансовые трудности графика?"}
+    path = "/api/saved-transcriptions/old"
+    text = "На закупку оборудования не хватило денег."
+    assert client.put(path, json={"full_text": text}).status_code == 200
+    assert text not in client.post(CHAT, json=question).text
+    monkeypatch.setenv("LIBRARY_TEI_SOCKET", "/tmp/test-only.sock")
+    monkeypatch.setenv("LIBRARY_EMBEDDING_MODEL", "test-encoder")
+    encoded: list[str] = []
+
+    async def embed(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            return httpx.Response(200, json={"model_id": "test-encoder"})
+        inputs = json.loads(request.content)["inputs"]
+        encoded.extend(inputs)
+        return httpx.Response(200, json=[
+            [1, 0] if s in (text, question["question"]) or "Чужой" in s else [0, 1]
+            for s in inputs
+        ])
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", embed)
+
+    async def refresh() -> None:
+        from gigaam_transcriber.library_index import refresh_index
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/library.db")
+        try:
+            await refresh_index(async_sessionmaker(engine, expire_on_commit=False))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(refresh())
+    encoded.clear()
+    asyncio.run(refresh())
+    answer = client.post(CHAT, json=question).json()
+    assert encoded == [question["question"]]
+    assert answer["sources"][0]["excerpt"] == text
+    assert any("графика" in s["excerpt"] for s in answer["sources"])
+    assert "Чужой" not in llm.call.call_args.args[1]
+    assert text not in client.post(CHAT, json={**question, "q": "графика"}).text
+    monkeypatch.setenv("LIBRARY_EMBEDDING_MODEL", "different-encoder")
+    encoded.clear()
+    assert text not in client.post(CHAT, json=question).text
+    assert not encoded
+    monkeypatch.setenv("LIBRARY_EMBEDDING_MODEL", "test-encoder")
+    assert client.put(path, json={"full_text": "Всё оплатили."}).status_code == 200
+    assert "Всё оплатили" not in client.post(CHAT, json=question).text
+    assert encoded == [question["question"]]
+
+
+def test_encoder_failure_preserves_keyword_sources(library, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = library
+    monkeypatch.setenv("LIBRARY_TEI_SOCKET", "/nonexistent/dialogscribe/tei.sock")
+    monkeypatch.setenv("LIBRARY_EMBEDDING_MODEL", "test-encoder")
+    result = client.post(CHAT, json={"question": "Бюджет Ориона?"}).json()
+    assert result["sources"][0]["transcription_id"] == "old"
+
+
+@pytest.mark.parametrize("failure", ["none", "overload", "duplicate"])
+def test_rerank_is_private_batched_and_atomic(library, monkeypatch, failure):
+    client, _ = library
+    question = {"question": "Проверка графика"}
+    original = client.post(CHAT, json=question).json()["sources"]
+    monkeypatch.setenv("LIBRARY_RERANK_SOCKET", "/tmp/rerank-test.sock")
+    batches = []
+
+    async def rank(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert request.url.path == "/rerank" and body["query"] == question["question"]
+        assert 0 < len(body["texts"]) <= 8
+        assert "Чужой" not in str(body)
+        batches.append(body["texts"])
+        if len(batches) == 2 and failure == "overload":
+            return httpx.Response(429)
+        return httpx.Response(200, json=[
+            {"index": 0 if failure == "duplicate" else i, "score": float(i + 10 * len(batches))}
+            for i in range(len(body["texts"]))
+        ])
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", rank)
+    result = client.post(CHAT, json=question).json()["sources"]
+    assert batches
+    if failure == "none":
+        assert len(batches) >= 2
+        assert result[0]["transcription_id"] != original[0]["transcription_id"]
+        assert len(result) == len(original) == 16
+    else:
+        assert result == original
+
+
+def test_repeated_boilerplate_cannot_fill_all_source_slots(library, monkeypatch):
+    client, _ = library
+    phrase = "Проверка графика: после проверки графика перенесли отгрузку."
+    assert client.put("/api/saved-transcriptions/0", json={"full_text": phrase}).status_code == 200
+    monkeypatch.setenv("LIBRARY_RERANK_SOCKET", "/tmp/rerank-test.sock")
+
+    async def rank(self, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=[
+            {"index": i, "score": 0.1 if phrase in s else 0.9}
+            for i, s in enumerate(json.loads(request.content)["texts"])
+        ])
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", rank)
+    result = client.post(CHAT, json={"question": "Проверка графика"}).json()
+    assert phrase in [p["excerpt"] for p in result["sources"][:2]]
+
+
+def test_delete_removes_index_without_sqlite_foreign_keys(library, tmp_path: Path):
+    client, _ = library
+    with closing(sqlite3.connect(tmp_path / "library.db")) as db:
+        db.execute("INSERT INTO library_embeddings VALUES ('old', 3, 'test', X'01')")
+        db.commit()
+        assert client.delete("/api/saved-transcriptions/old").status_code == 204
+        assert db.execute("SELECT id FROM library_embeddings").fetchall() == []
+
+
+def test_weak_vector_only_matches_do_not_flood_the_prompt():
+    from gigaam_transcriber.library_chat import Passage, _combine, _diverse
+
+    def hit(index: int, score: float) -> Passage:
+        return Passage(str(index), "Test", datetime(2026, 1, 1), 0, str(index), score, None, None, 0, 3)
+
+    keywords = [hit(i, 2.0) for i in range(16)]
+    noise = [hit(i, 0.001) for i in range(16, 48)]
+    assert _diverse(_combine(keywords, noise)) == keywords
+    assert not _combine([], noise)
+    assert len(_combine([], [hit(i, 0.1) for i in range(16)])) <= 3
+    assert _combine(keywords, [hit(15, 0.001)])[0].meeting_id == "15"

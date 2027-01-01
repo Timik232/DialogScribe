@@ -8,6 +8,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -142,6 +143,19 @@ class SavedTranscription(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utcnow, onupdate=_utcnow)
 
     user = relationship("User", backref="saved_transcriptions")
+
+
+class LibraryEmbedding(Base):
+    """Revision marker; only SQLite keeps its float32 matrix here."""
+
+    __tablename__ = "library_embeddings"
+
+    id: Mapped[str] = mapped_column(
+        ForeignKey("saved_transcriptions.id", ondelete="CASCADE"), primary_key=True
+    )
+    revision: Mapped[int] = mapped_column(Integer)
+    encoder: Mapped[str] = mapped_column(Text)
+    vectors: Mapped[bytes] = mapped_column(LargeBinary)
 
 
 class TranscriptVersion(Base):
