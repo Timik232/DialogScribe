@@ -26,6 +26,7 @@ from gigaam_transcriber.library_filters import (
 from gigaam_transcriber.limits import check_limit
 from gigaam_transcriber.mindmap import generate_mindmap_markdown
 from gigaam_transcriber.models import (
+    LibraryEmbedding,
     SavedTranscription,
     SavedTranscriptionTag,
     TranscriptVersion,
@@ -508,6 +509,7 @@ async def delete_transcription(
 ):
     obj = await _get_owned_transcription(transcription_id, _user, db, lock=True)
     # SQLite deployments do not necessarily enforce FK cascades.
+    await db.execute(delete(LibraryEmbedding).where(LibraryEmbedding.id == obj.id))
     await db.execute(delete(SavedTranscriptionTag).where(SavedTranscriptionTag.transcription_id == obj.id))
     await db.execute(delete(TranscriptVersion).where(TranscriptVersion.transcription_id == obj.id))
     await db.delete(obj)

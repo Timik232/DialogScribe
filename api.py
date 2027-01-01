@@ -15,6 +15,8 @@ from gigaam_transcriber import GigaAMTranscriber
 from gigaam_transcriber.auth import bootstrap_admin
 from gigaam_transcriber.database import async_session_factory
 from gigaam_transcriber.jobs import recover_stale_jobs, run_job_cleanup, shutdown_jobs
+from gigaam_transcriber.library_index import enabled as library_index_enabled
+from gigaam_transcriber.library_index import run_indexer
 from gigaam_transcriber.rate_limit import ip_rate_limit
 from gigaam_transcriber.settings import is_development
 from gigaam_transcriber.utils import setup_logging
@@ -72,11 +74,18 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Job recovery sweep failed")
     cleanup_task = asyncio.create_task(run_job_cleanup(), name="transcription-job-cleanup")
+    index_task = None
+    if library_index_enabled():
+        index_task = asyncio.create_task(run_indexer(async_session_factory), name="library-index")
     try:
         yield
     finally:
         cleanup_task.cancel()
         try:
+            if index_task is not None:
+                index_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await index_task
             with suppress(asyncio.CancelledError):
                 await cleanup_task
             await shutdown_jobs()
