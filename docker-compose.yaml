@@ -24,7 +24,7 @@ services:
       start_period: 10s
 
   dialogscribe-web:
-    image: ${DIALOGSCRIBE_REPOSITORY:-dialogscribe}@sha256:ec8da6039518ce434d298c9109097eaa9b960ee670b11395a78aa30c9172c116
+    image: ${DIALOGSCRIBE_REPOSITORY:-dialogscribe}@sha256:417c44873ff9f13813fff97a8613f9fe04906947383321d5acc10c4a486e69dd
     build:
       context: .
       dockerfile: Dockerfile
