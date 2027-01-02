@@ -32,7 +32,11 @@ Set `DIALOGSCRIBE_REPOSITORY` to the registry and image name without the
 digest. For builds, `PIP_INDEX_URL` defaults to PyPI; use `PIP_TRUSTED_HOST`
 only for an explicitly trusted mirror. If the Jenkins agent uses a different
 mount path than the Docker host, set `DIALOGSCRIBE_HOST_WORKSPACE` to its
-host-side job directory. Keep the job's inline pipeline in sync with `Jenkinsfile`.
+host-side job directory. The built-in agent can also read these three
+non-secret settings from `$JENKINS_HOME/pipelines/dialogscribe-ci/build.env`
+as plain `NAME=value` lines. Environment variables take precedence. The job
+verifies a workspace marker before cleanup. Keep the inline pipeline in
+sync with `Jenkinsfile`.
 
 ## Rollback
 

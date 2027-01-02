@@ -21,22 +21,34 @@ pipeline {
         APP_IMAGE = "dialogscribe-ci-app:${BUILD_NUMBER}"
         NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org'
         JWT_SECRET = 'ci-test-only'
-        HOST_WORKSPACE = "${env.DIALOGSCRIBE_HOST_WORKSPACE ?: env.WORKSPACE}"
     }
 
     stages {
         stage('Clean checkout') {
             steps {
+                script {
+                    // The Docker daemon may see a different path from the Jenkins agent.
+                    def settings = sh(returnStdout: true, script: '''
+                        set +x
+                        file="$JENKINS_HOME/pipelines/dialogscribe-ci/build.env"
+                        if [ -r "$file" ]; then
+                            grep -E '^(DIALOGSCRIBE_HOST_WORKSPACE|PIP_INDEX_URL|PIP_TRUSTED_HOST)=' "$file" || :
+                        fi
+                    ''')
+                    for (String line : settings.readLines()) {
+                        def pair = line.split('=', 2)
+                        if (!env[pair[0]]) env[pair[0]] = pair[1]
+                    }
+                    env.HOST_WORKSPACE = env.DIALOGSCRIBE_HOST_WORKSPACE ?: env.WORKSPACE
+                }
                 sh '''
                     set -eu
-                    case "$HOST_WORKSPACE" in
-                        /*/"$JOB_BASE_NAME") ;;
-                        *) echo "Unexpected host workspace for $JOB_BASE_NAME" >&2; exit 1 ;;
-                    esac
+                    marker=$(mktemp .checkout-XXXXXXXX)
+                    trap 'rm -f -- "$marker"' EXIT
                     docker run --rm \
-                        -v "$HOST_WORKSPACE:/w" \
+                        --mount "type=bind,src=$HOST_WORKSPACE,dst=/w" \
                         alpine:3 \
-                        sh -c "chown -R $(id -u):$(id -g) /w && find /w -mindepth 1 -maxdepth 1 -exec rm -rf {} +"
+                        sh -c "test -f /w/$marker && chown -R $(id -u):$(id -g) /w && find /w -mindepth 1 -maxdepth 1 -exec rm -rf {} +"
                 '''
                 sh '''
                     set -eu
