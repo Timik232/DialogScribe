@@ -36,8 +36,14 @@ pipeline {
                         fi
                     ''')
                     for (String line : settings.readLines()) {
-                        def pair = line.split('=', 2)
-                        if (!env[pair[0]]) env[pair[0]] = pair[1]
+                        def value = line.substring(line.indexOf('=') + 1)
+                        if (line.startsWith('DIALOGSCRIBE_HOST_WORKSPACE=') && !env.DIALOGSCRIBE_HOST_WORKSPACE) {
+                            env.DIALOGSCRIBE_HOST_WORKSPACE = value
+                        } else if (line.startsWith('PIP_INDEX_URL=') && !env.PIP_INDEX_URL) {
+                            env.PIP_INDEX_URL = value
+                        } else if (line.startsWith('PIP_TRUSTED_HOST=') && !env.PIP_TRUSTED_HOST) {
+                            env.PIP_TRUSTED_HOST = value
+                        }
                     }
                     env.HOST_WORKSPACE = env.DIALOGSCRIBE_HOST_WORKSPACE ?: env.WORKSPACE
                 }
