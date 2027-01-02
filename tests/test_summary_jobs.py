@@ -27,6 +27,28 @@ from tests.conftest import make_mock_user
 TERMINAL = ("completed", "failed", "cancelled")
 
 
+@pytest.mark.parametrize("total,expected", [(4, {"0", "2", "3", "4"}), (3, {"2", "3", "4"})])
+def test_global_cap_counts_only_results_kept_per_user(monkeypatch, total, expected):
+    from datetime import datetime, timedelta, timezone
+
+    from gigaam_transcriber import summary_jobs as jobs
+
+    monkeypatch.setenv("SUMMARY_JOB_MAX_FINISHED_PER_USER", "2")
+    monkeypatch.setenv("SUMMARY_JOB_MAX_FINISHED", str(total))
+    now = datetime.now(timezone.utc)
+    store = {
+        str(i): jobs.SummaryJob(
+            id=str(i), user_id=owner, status=jobs.COMPLETED,
+            finished_at=now - timedelta(seconds=5 - i),
+        )
+        for i, owner in enumerate(("a", "b", "b", "b", "c"))
+    }
+    store["active"] = jobs.SummaryJob(id="active", user_id="b", status=jobs.RUNNING)
+    monkeypatch.setattr(jobs, "_jobs", store)
+    jobs._sweep(now)
+    assert set(store) == expected | {"active"}
+
+
 @pytest.fixture()
 def client():
     mock_transcriber = MagicMock()

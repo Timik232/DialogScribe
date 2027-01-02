@@ -52,6 +52,21 @@ def editor(tmp_path, monkeypatch):
     asyncio.run(engine.dispose())
 
 
+def test_legacy_rename_preserves_full_text_and_turns(editor: tuple[TestClient, async_sessionmaker]) -> None:
+    c, _ = editor
+    path = f"{ROOT}/old"
+    original = c.get(path).json()
+
+    response = c.put(path, json={"title": "Новое название", "revision": original["revision"]})
+
+    assert response.status_code == 200, response.text
+    saved = c.get(path).json()
+    assert saved["title"] == "Новое название"
+    assert saved["full_text"] == original["full_text"]
+    assert saved["segments_json"] == original["segments_json"]
+    assert saved["revision"] == original["revision"] + 1
+
+
 def test_edits_are_consistent_versioned_and_private(editor):
     c, _ = editor
     path = f"{ROOT}/old"

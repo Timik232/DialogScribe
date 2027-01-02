@@ -187,7 +187,7 @@ validation.json              machine-readable result of scripts/validate.py
 ```
 
 Reproduce: `cd {ROOT} && PYTHONPATH=pylibs OMP_NUM_THREADS=8 python scripts/extract_librispeech.py && python scripts/build_sim.py && python scripts/build_ami.py && python scripts/validate.py && python scripts/make_report.py`
-(Python = `/home/timur/github/DialogScribe/.venv-test/bin/python`, numpy + soundfile only; pyarrow was installed to `pylibs/` for parquet extraction, scipy is not used.)
+(Python = `python`, numpy + soundfile only; pyarrow was installed to `pylibs/` for parquet extraction, scipy is not used.)
 
 ## 2. Sources
 

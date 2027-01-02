@@ -19,17 +19,20 @@ pipeline {
     environment {
         PYTHON_IMAGE = "dialogscribe-ci-python:${BUILD_NUMBER}"
         APP_IMAGE = "dialogscribe-ci-app:${BUILD_NUMBER}"
-        PIP_INDEX_URL = 'http://192.168.1.48:3141/root/pypi/+simple/'
-        PIP_EXTRA_INDEX_URL = 'https://pypi.org/simple/'
         NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org'
         JWT_SECRET = 'ci-test-only'
-        HOST_WORKSPACE = '/DATA/AppData/jenkins/home/workspace/dialogscribe-ci'
+        HOST_WORKSPACE = "${env.DIALOGSCRIBE_HOST_WORKSPACE ?: env.WORKSPACE}"
     }
 
     stages {
         stage('Clean checkout') {
             steps {
                 sh '''
+                    set -eu
+                    case "$HOST_WORKSPACE" in
+                        /*/"$JOB_BASE_NAME") ;;
+                        *) echo "Unexpected host workspace for $JOB_BASE_NAME" >&2; exit 1 ;;
+                    esac
                     docker run --rm \
                         -v "$HOST_WORKSPACE:/w" \
                         alpine:3 \
@@ -92,7 +95,7 @@ pipeline {
             steps {
                 sh '''
                     NOCACHE_FLAG="$(cat .ci-artifacts/nocache-flag)"
-                    docker build $NOCACHE_FLAG -f ci/Dockerfile.python -t "$PYTHON_IMAGE" .
+                    docker build $NOCACHE_FLAG --build-arg PIP_INDEX_URL --build-arg PIP_TRUSTED_HOST -f ci/Dockerfile.python -t "$PYTHON_IMAGE" .
                 '''
             }
         }
@@ -212,7 +215,7 @@ pipeline {
             steps {
                 sh '''
                     NOCACHE_FLAG="$(cat .ci-artifacts/nocache-flag)"
-                    docker build $NOCACHE_FLAG -t "$APP_IMAGE" .
+                    docker build $NOCACHE_FLAG --build-arg PIP_INDEX_URL --build-arg PIP_TRUSTED_HOST -t "$APP_IMAGE" .
                 '''
             }
         }

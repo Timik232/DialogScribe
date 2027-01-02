@@ -27,11 +27,12 @@ export function getLiveHintsWsUrl(): string {
 
 const SOURCE_TAGS: Record<'mic' | 'tab', number> = { mic: 1, tab: 2 };
 
-/** Control frames of a v2 session and the server acknowledgement for each. */
+/** Control frames and the server acknowledgement for each. */
 export type LiveControl = 'pause' | 'resume' | 'stop';
 const CONTROL_ACK: Record<LiveControl, string> = { pause: 'paused', resume: 'resumed', stop: 'stopped' };
 const NEGOTIATION_TIMEOUT_MS = 10_000;
 const CONTROL_TIMEOUT_MS = 5_000;
+const LEGACY_STOP_TIMEOUT_MS = 25_000;
 
 export type LiveSessionMode =
 	| { kind: 'legacy' }
@@ -67,6 +68,8 @@ export class LiveHintsClient {
 	private closedByUser = false;
 	private streamParams: LiveStreamParams | null = null;
 	private legacyCaptureTiming = false;
+	private legacyStopping = false;
+	private rejectLegacyStop: (() => void) | null = null;
 	private sequencer = new PcmSequencer();
 
 	onTranscript: (segment: LiveTranscriptSegment) => void = () => {};
@@ -159,6 +162,10 @@ export class LiveHintsClient {
 					return;
 				}
 				this.interceptor = null;
+				if (this.legacyStopping) {
+					this.rejectLegacyStop?.();
+					return;
+				}
 				if (this.noReconnect || this.closedByUser) {
 					if (!this.closedByUser) {
 						this.onStreamClosed({ code: event.code, reason: event.reason, wasClean: event.wasClean });
@@ -184,12 +191,7 @@ export class LiveHintsClient {
 		);
 	}
 
-	/**
-	 * Configure the session and negotiate the audio protocol. The plain
-	 * `session_config` is sent first; only when its reply advertises
-	 * `pcm_stream_v2` does the client opt in and wait for the v2 ack. Without
-	 * a stream advertisement the legacy (v1) MediaRecorder path is used.
-	 */
+	/** Opt into pcm_stream_v2 only after the server advertises it; otherwise use MediaRecorder. */
 	async startSession(
 		templateKey: string,
 		contextText: string,
@@ -256,22 +258,34 @@ export class LiveHintsClient {
 		});
 	}
 
-	/** Send a v2 control frame and wait for its acknowledgement. */
+	/** Legacy stop uses the same frame but confirms the window queue's outcome. */
 	control(type: LiveControl): Promise<void> {
+		const socket = this.ws;
+		if (!socket || socket.readyState !== WebSocket.OPEN) {
+			return Promise.reject(new LiveNegotiationError('closed'));
+		}
+		const legacyStop = type === 'stop' && this.streamParams === null;
+		if (legacyStop) this.legacyStopping = true;
 		const ackType = CONTROL_ACK[type];
 		return new Promise((resolve, reject) => {
 			const previous = this.interceptor;
 			const finish = () => {
 				clearTimeout(timer);
 				if (this.interceptor === claim) this.interceptor = previous;
+				if (legacyStop) this.rejectLegacyStop = null;
 			};
 			const claim = (data: Record<string, unknown>): boolean => {
 				if (data.type === ackType) {
 					finish();
-					resolve();
+					if (legacyStop && data.incomplete !== false) {
+						reject(new LiveNegotiationError('incomplete'));
+					} else {
+						resolve();
+					}
 					return true;
 				}
-				if (data.type === 'error') {
+				// An ASR error is not the legacy barrier reply; later chunks can still commit.
+				if (data.type === 'error' && (!legacyStop || data.code === 'unknown_type')) {
 					finish();
 					reject(new LiveNegotiationError(String(data.code ?? 'error'), String(data.message ?? data.code ?? 'error')));
 					return true;
@@ -281,17 +295,24 @@ export class LiveHintsClient {
 			const timer = setTimeout(() => {
 				finish();
 				reject(new LiveNegotiationError('timeout', `Timed out waiting for ${ackType}`));
-			}, CONTROL_TIMEOUT_MS);
+			}, legacyStop ? LEGACY_STOP_TIMEOUT_MS : CONTROL_TIMEOUT_MS);
 			this.interceptor = claim;
-			this.ws?.send(JSON.stringify({ type }));
+			if (legacyStop) {
+				this.rejectLegacyStop = () => {
+					finish();
+					reject(new LiveNegotiationError('closed'));
+				};
+			}
+			try {
+				socket.send(JSON.stringify({ type }));
+			} catch (err) {
+				finish();
+				reject(err);
+			}
 		});
 	}
 
-	/**
-	 * Send one PCM16 packet `[tag][u32 LE seq][samples]`. Sequence numbers run
-	 * per source from 0 and restart with `beginEpoch()`. Returns false when the
-	 * socket is gone or backlogged (the backlog callback fires once).
-	 */
+	/** Send [tag][u32 LE seq][PCM16]. Each source restarts at zero per epoch. Return false on disconnect or backlog. */
 	sendPcmPacket(source: LiveSourceName, samples: Int16Array): boolean {
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
 		if (this.ws.bufferedAmount > BACKLOG_LIMIT_BYTES) {
@@ -335,7 +356,9 @@ export class LiveHintsClient {
 	}
 
 	sendAudioChunk(audio: ArrayBuffer | Uint8Array, source: "mic" | "tab", origin?: number): void {
-		if (!this.ws) return;
+		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+			throw new LiveNegotiationError('closed');
+		}
 		const bytes = audio instanceof Uint8Array ? audio : new Uint8Array(audio);
 		if (bytes.length === 0) return;
 		const framed = new Uint8Array(bytes.length + 1);
@@ -365,6 +388,7 @@ export class LiveHintsClient {
 		this.reconnectAttempts++;
 
 		setTimeout(() => {
+			if (this.closedByUser || this.legacyStopping) return;
 			const token = getAccessToken();
 			if (token) {
 				this.connect(token).then(() => {

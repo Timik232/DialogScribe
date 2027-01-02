@@ -120,19 +120,15 @@
 		return `${s} с`;
 	}
 
-	function onFileSelected(file: File): void {
+	function onFileSelected(file: File | null): void {
 		selectedFile = file;
 		if (!retrying) error = '';
 	}
 
-	// ── Page-wide drag & drop ──
 	let pageRoot: HTMLDivElement | undefined = $state();
+	let uploader: ReturnType<typeof AudioUploader> | undefined;
 	let pageDragging = $state(false);
 	let dragDepth = 0;
-
-	function isMediaFile(file: File): boolean {
-		return file.type.startsWith('audio/') || file.type.startsWith('video/') || /\.(mp3|wav|m4a|ogg|opus|flac|aac|mp4|webm|mkv|mov|avi)$/i.test(file.name);
-	}
 
 	function onPageDragEnter(e: DragEvent): void {
 		if (!e.dataTransfer?.types.includes('Files')) return;
@@ -151,14 +147,14 @@
 	}
 
 	function onPageDrop(e: DragEvent): void {
+		const handledByUploader = e.defaultPrevented;
 		e.preventDefault();
 		e.stopPropagation();
 		dragDepth = 0;
 		pageDragging = false;
+		if (handledByUploader) return;
 		const file = e.dataTransfer?.files?.[0];
-		if (file && isMediaFile(file)) {
-			onFileSelected(file);
-		}
+		if (file) uploader?.handleFile(file);
 	}
 
 	$effect(() => {
@@ -339,7 +335,8 @@
 	}
 
 	async function transcribe(): Promise<void> {
-		if (!selectedFile || loading || retrying || !mounted) return;
+		const file = selectedFile;
+		if (!file || loading || retrying || !mounted) return;
 		const request = jobRequests.start();
 		if (!request) return;
 		captureStoredResult();
@@ -366,7 +363,7 @@
 
 		try {
 			const formData = new FormData();
-			formData.append('file', selectedFile);
+			formData.append('file', file);
 			formData.append('diarization_mode', diarizationMode);
 			formData.append('denoise', denoiseMode);
 			formData.append('clean_fillers', String(cleanFillers));
@@ -602,7 +599,7 @@
 
 	<section class="card upload-section">
 		<h3>Аудио или видео файл</h3>
-		<AudioUploader onfile={onFileSelected} />
+		<AudioUploader bind:this={uploader} onfile={onFileSelected} />
 		<TranscriptOptions bind:cleanFillers bind:useDictionary />
 
 		<div class="settings-row">

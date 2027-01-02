@@ -24,13 +24,14 @@ AUDIO = Path(__file__).parent / "fixtures" / "vad_speech_4s.wav"
 async def test_cancel_during_gateway_backoff_prevents_next_post(running_job, monkeypatch):
     from gigaam_transcriber.checkpoints import JobCheckpoint
 
-    transcriber = GigaAMTranscriber(hf_token="test")
+    transcriber = GigaAMTranscriber(hf_token="test", asr_url="https://asr.example.org")
     monkeypatch.setattr(transcriber, "_get_speaker_segments", Mock(return_value=[SpeakerSegment(0, 4, "A")]))
     loop = asyncio.get_running_loop()
     request = httpx.Request("POST", "http://x")
     attempts = []
 
     async def cancel_on_failure(self, *args, **kwargs):
+        assert args[0] == "https://asr.example.org/v1/audio/transcriptions"
         attempts.append(1)
         if len(attempts) == 1:
             await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(

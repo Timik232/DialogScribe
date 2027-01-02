@@ -3,36 +3,34 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.dev
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        PIP_TRUSTED_HOST: ${PIP_TRUSTED_HOST:-}
     container_name: dialogscribe-dev
     user: "10001:10003"
     ports:
       - "7860:7860"
     environment:
-      # Transcription via the LiteLLM ASR gateway (URL/model defaults live in
-      # the app; the key comes from LLM_API_KEY / LITELLM_API_KEY).
-      # LLM for summary / insights / chat (OpenAI-compatible API)
+      - LITELLM_URL
+      - LITELLM_MODEL
+      - LITELLM_API_KEY
+      - LOCAL_LLM_MODELS
+      - LLM_MODELS
+      - WS_ALLOWED_ORIGINS
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-https://api.openai.com/v1}
       - LLM_MODEL=${LLM_MODEL:-gpt-4.1}
-      # Auth — dev-only secrets MUST come from the operator's environment
-      # (.env.dev, gitignored). No committed defaults: compose refuses to
-      # start without explicit values.
       - ENVIRONMENT=development
       - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env.dev (dev-only value, >=32 chars)}
       - API_KEY=${API_KEY:-}
       - V1_API_ENABLED=${V1_API_ENABLED:-false}
-      # Database — disposable dev SQLite inside the container (named volume
-      # keeps it across restarts); override for anything you care about.
       - DATABASE_URL=${DATABASE_URL:-sqlite+aiosqlite:////app/data/dialogscribe-dev.db}
-      # Server
       - HOST=0.0.0.0
       - PORT=7860
       - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2048}
-      # Bootstrap admin (dev-only credentials from operator env, no defaults)
       - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@local.dev}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env.dev (dev-only value)}
-      # Frontend origin (CoPilot Sales dev server)
-      - FRONTEND_URL=http://localhost:5173
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:5173}
     volumes:
       - dialogscribe_data:/app/data
       - hf-cache:/home/appuser/.cache

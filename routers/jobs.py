@@ -1,16 +1,4 @@
-"""Background transcription jobs — REST API.
-
-``POST /api/jobs``        upload + create, returns immediately with a job id
-``GET /api/jobs``        the user's jobs (active first, recent history)
-``GET /api/jobs/{id}``   status/progress/result for polling
-``POST /api/jobs/{id}/retry`` resume a retained ASR failure
-``DELETE /api/jobs/{id}`` cancel
-
-The mobile-UX contract (docs/design/background-jobs.md): the client may
-disappear at any point — screen off, app killed, network drop — and the
-work still finishes on the server, lands in saved-transcriptions, and is
-discoverable by polling or from the history page.
-"""
+"""Submit, poll, retry and cancel background transcription jobs. Disconnecting does not cancel a job."""
 
 from __future__ import annotations
 
@@ -44,11 +32,8 @@ from routers._uploads import spool_upload
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
-# Фронтенд присылает {none, simple, advanced}; API-потребители могут слать
-# и «внутренние» имена режимов {pyannote, hybrid} — принимаем оба словаря
-# и нормализуем к DiarizationMode через _map_diarization (как /api/transcribe
-# и autoflow). Раньше «advanced» проходил валидацию, но без маппинга уезжал
-# в transcribe(), где неизвестный режим молча давал [] → EmptyAudioError.
+# Принимаем имена режимов из интерфейса и API. До вызова transcribe
+# преобразуем simple и advanced в hybrid и pyannote.
 _ALLOWED_DIARIZATION = {"none", "simple", "advanced", "pyannote", "hybrid", "segments"}
 _ALLOWED_DENOISE = {"none", "light", "medium"}
 _MAX_LANG_LEN = 8
@@ -101,10 +86,7 @@ async def submit_job(
     if not ext:
         raise HTTPException(status_code=400, detail="Filename has no extension")
 
-    # spool_upload validates the extension against the shared allowlist and
-    # streams to a size-bounded 0600 tempfile; we then move it into the job
-    # store (data volume) so it survives the request and any client
-    # disconnect. Publish the job only after its durable input is in place.
+    # Move the validated upload to durable storage before publishing the job.
     try:
         with spool_upload(file) as tmp_path:
             size = os.path.getsize(tmp_path)

@@ -52,6 +52,7 @@
 	let pendingDrain = $state<PendingDrain>('none');
 	let streamRefused = $state(false);
 	let incomplete = $state(false);
+	let legacyInterrupted = false;
 	/** A stop requested while a barrier is in flight runs once that barrier settles. */
 	let stopQueued = $state(false);
 
@@ -64,8 +65,8 @@
 
 	const busy = $derived(pendingDrain !== 'none');
 	const canMark = $derived(sessionActive && captureRecording && !recordingPaused && !busy);
-	/** v2: save after the `stopped` ack, or an explicitly finalized incomplete result. */
-	const canSave = $derived(audioMode === 'legacy' || !sessionActive);
+	/** Do not save while a stop can still add final transcript segments. */
+	const canSave = $derived(!sessionActive || (audioMode === 'legacy' && pendingDrain !== 'stop'));
 
 	const totalWords = $derived(
 		transcriptSegments.reduce((acc, s) => acc + s.text.trim().split(/\s+/).filter(Boolean).length, 0)
@@ -210,10 +211,11 @@
 		backlog: 'Соединение не успевало передавать аудио — запись остановлена, результат неполный.',
 		closed: 'Соединение с сервером прервано — результат неполный. Сохранён только подтверждённый текст.',
 		timeout: 'Сервер не подтвердил завершение — результат может быть неполным.',
-		incomplete: 'Поток распознавания прерван — результат неполный. Сохранён только подтверждённый текст.'
+		incomplete: 'Поток распознавания прерван — результат неполный. Сохранён только подтверждённый текст.',
+		legacyIncomplete: 'Аудио обработано не полностью — результат неполный. Доступен только подтверждённый текст.'
 	} as const;
 
-	/** v2 failure path: keep committed text, drop drafts, stop capture, close. */
+	/** Keep committed text, discard drafts and close the failed session. */
 	function handleInterruption(reason: keyof typeof INCOMPLETE_MESSAGES): void {
 		if (!sessionActive) return;
 		pauseClock();
@@ -240,20 +242,33 @@
 		errorMessage = INCOMPLETE_MESSAGES[reason];
 	}
 
-	/** v2 barrier: flush the tail, send the control frame, wait for its ack. */
+	/** Flush the tail, send the control frame, then wait for its ack. */
 	async function barrier(kind: 'pause' | 'stop'): Promise<boolean> {
 		const client = wsClient;
 		if (!client || pendingDrain !== 'none') return false;
 		pendingDrain = kind;
 		pauseClock();
 		try {
-			await capture?.drain();
+			let captured = true;
+			if (audioMode === 'legacy') {
+				captured = (await capture?.stopLegacyCapture()) ?? true;
+			} else {
+				await capture?.drain();
+			}
 			await client.control(kind);
+			if (audioMode === 'legacy' && (!captured || legacyInterrupted)) {
+				handleInterruption('legacyIncomplete');
+				return false;
+			}
 			stream = discardPreviews(stream);
 			return true;
 		} catch (err) {
 			const code = err instanceof LiveNegotiationError || err instanceof LiveDrainError ? err.code : '';
-			handleInterruption(code === 'timeout' ? 'timeout' : 'incomplete');
+			// `unknown_type` is an older server that never acknowledges the legacy stop.
+			handleInterruption(
+				code === 'timeout' || code === 'unknown_type' ? 'timeout' : code === 'closed' ? 'closed'
+					: audioMode === 'legacy' ? 'legacyIncomplete' : 'incomplete'
+			);
 			return false;
 		} finally {
 			pendingDrain = 'none';
@@ -264,6 +279,7 @@
 		sessionStatus = 'connecting';
 		errorMessage = '';
 		incomplete = false;
+		legacyInterrupted = false;
 		try {
 			const token = getToken();
 			const client = new LiveHintsClient();
@@ -311,6 +327,7 @@
 			};
 
 			client.onReconnecting = () => {
+				legacyInterrupted = true;
 				sessionStatus = 'reconnecting';
 			};
 
@@ -375,8 +392,8 @@
 	}
 
 	async function stopSession(): Promise<void> {
-		if (audioMode === 'stream' && sessionActive && wsClient) {
-		// A barrier in flight owns the socket: run the stop right after it.
+		if (sessionActive && wsClient) {
+			// A barrier in flight owns the socket: run the stop right after it.
 			if (pendingDrain !== 'none') {
 				if (pendingDrain !== 'stop') stopQueued = true;
 				return;
@@ -414,7 +431,8 @@
 
 	function handleAudioChunk(audio: ArrayBuffer, source: 'mic' | 'tab', origin?: number): void {
 		// A stopped recorder can still deliver its pre-pause tail.
-		wsClient?.sendAudioChunk(audio, source, origin);
+		if (!wsClient) throw new LiveNegotiationError('closed');
+		wsClient.sendAudioChunk(audio, source, origin);
 	}
 
 	function handlePcmPacket(source: 'mic' | 'tab', samples: Int16Array): void {
@@ -424,18 +442,27 @@
 	}
 
 	async function togglePause(): Promise<void> {
+		if (busy) return;
 		if (audioMode !== 'stream' || !sessionActive) {
 			recordingPaused = !recordingPaused;
 			if (recordingPaused) {
 				pauseClock();
-				capture?.pauseLegacyCapture();
+				pendingDrain = 'pause';
+				try {
+					await capture?.pauseLegacyCapture();
+				} finally {
+					pendingDrain = 'none';
+				}
+				if (stopQueued && sessionActive) {
+					stopQueued = false;
+					void stopSession();
+				}
 			} else {
 				resumeClock();
 				if (captureRecording) capture?.resumeLegacyCapture();
 			}
 			return;
 		}
-		if (busy) return;
 		if (!recordingPaused) {
 			if (await barrier('pause')) recordingPaused = true;
 			if (stopQueued && sessionActive) {
@@ -466,7 +493,8 @@
 	/** v2: the capture card stopped locally; `complete` is false when its tail was lost. */
 	function handleCaptureStopped(complete: boolean): void {
 		if (!complete) {
-			handleInterruption('incomplete');
+			if (audioMode === 'legacy') void stopSession();
+			else handleInterruption('incomplete');
 			return;
 		}
 		if (audioMode === 'stream' && sessionActive && !recordingPaused) {
@@ -607,6 +635,7 @@
 			mode={audioMode}
 			{maxPacketSamples}
 			paused={recordingPaused}
+			stopping={audioMode === 'legacy' && pendingDrain === 'stop'}
 			onchunk={handleAudioChunk}
 			legacyOrigin={() => clock.seconds(performance.now()) - sessionOffset}
 			onpacket={handlePcmPacket}

@@ -1,13 +1,4 @@
-/**
- * Режимы разметки транскрипта в выпадающем списке «Диаризация».
- *
- * `value` уходит на сервер как `diarization_mode` (REST /api/transcribe, jobs API и autoflow
- * переводят его через `routers/_helpers._map_diarization`), `label` — строка в <select>,
- * `hint` — пояснение под списком. Один источник для /transcribe и /autoflow, чтобы списки не разъезжались.
- *
- * `segments` — не диаризация: обычная транскрибация по фразам (границы даёт VAD/паузы),
- * у каждого сегмента свой start/end, спикеры не определяются. Понятное имя — «сегментация».
- */
+/** Both forms send these values as diarization_mode. The server maps simple and advanced to internal names. */
 export const DIARIZATION_MODES: ReadonlyArray<{ value: string; label: string; hint: string }> = [
 	{ value: 'none', label: 'Нет', hint: 'Сплошной текст без меток времени.' },
 	{

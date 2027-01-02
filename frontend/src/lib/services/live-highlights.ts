@@ -65,12 +65,7 @@ export function highlightText(segments: readonly LiveTranscriptSegment[], mark: 
 	).map((segment) => segment.text).join(' ');
 }
 
-/**
- * The exact POST body the server needs: segments ordered by `start` across
- * audio sources, `full_text` as the space-joined turn texts (the server
- * regenerates it from the cleaned turns only in that form) and a duration
- * that covers every segment and mark.
- */
+/** Sort all sources by start time. The server can regenerate cleaned full_text only for space-joined turns. Duration must cover all marks. */
 export function prepareSave(
 	segments: readonly LiveTranscriptSegment[],
 	highlights: readonly LiveHighlight[],

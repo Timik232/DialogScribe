@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from gigaam_transcriber.usage import track_usage
 from tests.conftest import make_mock_user
 
 
@@ -406,6 +407,56 @@ class TestJobsApi:
         items = saved["items"] if isinstance(saved, dict) else saved
         assert any(item["id"] == final["saved_transcription_id"] for item in items)
 
+    def test_blank_result_completes_without_history(self, client, job_env):
+        c, transcriber, _ = client
+        transcriber.transcribe.return_value = _mock_transcriber(text="  ").transcribe.return_value
+        response = c.post("/api/jobs", files=[_audio_file()])
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+
+        final = _wait_terminal(c, job_id)
+        assert final["status"] == "completed", final
+        assert not final["result"]["text"].strip()
+        assert final["saved_transcription_id"] is None
+        assert final["retryable"] is False
+        assert not (job_env / f"{job_id}.wav").exists()
+
+    def test_completion_and_usage_survive_lost_commit_ack(self, client, monkeypatch):
+        from sqlalchemy import select
+        from sqlalchemy.exc import OperationalError
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from gigaam_transcriber.database import async_session_factory
+        from gigaam_transcriber.models import SavedTranscription, UsageEvent
+
+        c, _, _ = client
+        commit = AsyncSession.commit
+
+        async def commit_then_disconnect(db: AsyncSession) -> None:
+            await commit(db)
+            if any(isinstance(obj, SavedTranscription) for obj in db.identity_map.values()):
+                raise OperationalError("private query", {}, OSError("commit acknowledgement lost"))
+
+        async def usage_by_id() -> dict[str, str]:
+            async with async_session_factory() as db:
+                rows = await db.scalars(select(UsageEvent).where(UsageEvent.user_id == make_mock_user().id))
+                return {row.id: row.event_type for row in rows}
+
+        before = c.portal.call(usage_by_id)
+        monkeypatch.setattr(AsyncSession, "commit", commit_then_disconnect)
+        monkeypatch.setattr("gigaam_transcriber.usage.track_usage", track_usage)
+
+        response = c.post("/api/jobs", files=[_audio_file()])
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        final = _wait_terminal(c, job_id)
+        assert final["status"] == "completed", final
+        assert final["saved_transcription_id"]
+        assert c.post(f"/api/jobs/{job_id}/retry").status_code == 409
+        after = c.portal.call(usage_by_id)
+        assert sorted(event for key, event in after.items() if key not in before) == [
+            "file_upload", "transcription_minutes",
+        ]
 
     def test_input_file_lands_in_store_and_is_removed(self, client, job_env):
         c, mock_t, app = client
@@ -554,7 +605,7 @@ def job_env_dir(client):
     return jobs_module.JOB_STORE_DIR
 
 
-@pytest.mark.parametrize("failure", ["asr", "storage"])
+@pytest.mark.parametrize("failure", ["asr", "storage", "final_save"])
 def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch, failure):
     """Keep the database and input across two independent API lifespans."""
     from pathlib import Path
@@ -568,13 +619,15 @@ def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch, failu
     from gigaam_transcriber.database import async_session_factory
     from gigaam_transcriber.exceptions import ASRError
     from gigaam_transcriber.litellm_client import LiteLLMASRClient
-    from gigaam_transcriber.models import TranscriptionCheckpoint
+    from gigaam_transcriber.models import SavedTranscription, TranscriptionCheckpoint, UsageEvent
     from gigaam_transcriber.transcriber import GigaAMTranscriber
+    from routers import _persistence
 
     app, worker = job_app
     wav = (Path(__file__).parent / "fixtures" / "vad_speech_4s.wav").read_bytes()
     turns = Mock(return_value=[SpeakerSegment(0, 2, "A"), SpeakerSegment(2, 4, "B")])
     post = AsyncMock(side_effect=["первая", ASRError("offline") if failure == "asr" else "вторая", "вторая"])
+    expected_parts = 2 if failure == "final_save" else 1
     if failure == "storage":
         store = JobCheckpoint._store
 
@@ -584,18 +637,39 @@ def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch, failu
             await store(self, part, payload)
 
         monkeypatch.setattr(JobCheckpoint, "_store", fail_once)
+    if failure == "final_save":
+        insert = _persistence.insert_transcript
+
+        async def fail_final_insert_once(db, obj, original=None):
+            await insert(db, obj, original)
+            monkeypatch.setattr(_persistence, "insert_transcript", insert)
+            raise OperationalError("private query", {}, OSError("history storage unavailable"))
+
+        monkeypatch.setattr(_persistence, "insert_transcript", fail_final_insert_once)
+        monkeypatch.setattr("gigaam_transcriber.usage.track_usage", track_usage)
     monkeypatch.setattr(GigaAMTranscriber, "_get_speaker_segments", turns)
     monkeypatch.setattr(LiteLLMASRClient, "_post_transcription", post)
 
+    async def persisted():
+        async with async_session_factory() as db:
+            user_id = make_mock_user().id
+            history = await db.scalars(select(SavedTranscription.id).where(SavedTranscription.user_id == user_id))
+            usage = await db.scalars(select(UsageEvent).where(UsageEvent.user_id == user_id))
+            return set(history), {item.id: (item.event_type, item.value) for item in usage}
+
+    before_history, before_usage = asyncio.run(persisted())
     with TestClient(app) as c:
         worker.transcribe.side_effect = GigaAMTranscriber(hf_token="test").transcribe
         response = c.post("/api/jobs", files=[_audio_file(content=wav)], data={"diarization_mode": "advanced"})
         assert response.status_code == 202
         job_id = response.json()["id"]
         failed = _wait_terminal(c, job_id)
+        assert failed["status"] == "failed", failed
         assert "private query" not in failed["error"]
-        assert failed["retryable"] and failed["parts_done"] == 1
+        assert failed["retryable"] and failed["parts_done"] == expected_parts
         assert failed["parts_total"] == 2 and failed["result"] is None
+        assert (job_env / f"{job_id}.wav").read_bytes() == wav
+        assert c.portal.call(persisted) == (before_history, before_usage)
 
     with TestClient(app) as c:
         worker.transcribe.side_effect = GigaAMTranscriber(hf_token="test").transcribe
@@ -605,6 +679,15 @@ def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch, failu
         assert final["parts_done"] == 2 and final["effective_mode"] == "pyannote"
         assert final["result"]["text"] == "первая вторая"
         assert final["saved_transcription_id"]
+        assert c.post(f"/api/jobs/{job_id}/retry").status_code == 409
+
+    after_history, after_usage = asyncio.run(persisted())
+    assert after_history - before_history == {final["saved_transcription_id"]}
+    if failure == "final_save":
+        new_usage = sorted(value for key, value in after_usage.items() if key not in before_usage)
+        assert [event for event, _ in new_usage] == ["file_upload", "transcription_minutes"]
+        assert new_usage[0][1] == 1
+        assert new_usage[1][1] == pytest.approx(final["result"]["duration"] / 60)
 
     async def remaining():
         async with async_session_factory() as db:
@@ -612,4 +695,5 @@ def test_http_retry_restores_real_wav_parts(job_app, job_env, monkeypatch, failu
 
     assert asyncio.run(remaining()) is None
     assert not (job_env / f"{job_id}.wav").exists()
-    assert post.await_count == 3 and turns.call_count == 1
+    assert post.await_count == (2 if failure == "final_save" else 3)
+    assert turns.call_count == 1

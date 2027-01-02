@@ -1,12 +1,5 @@
-"""
-Оркестрация Autoflow: транскрипция → саммари → инсайты → майндмэп.
-
-Стадии пайплайна описаны явным enum'ом :class:`AutoflowStage`; каждое
-событие прогресса несёт структурированную стадию (:class:`StageEvent`),
-а не выводится из текста сообщения. Отключённые флагами стадии
-(``include_summary`` / ``include_insights`` / ``include_mindmap``)
-пропускаются: эмитится ровно одно событие ``stage="skipped"`` с полем
-``skipped_stage``, и их выходы отсутствуют в результате.
+"""Стадии Autoflow передаются в StageEvent, а не определяются по тексту сообщения.
+Для отключённого этапа отправляется одно событие skipped без результата этапа.
 """
 
 from __future__ import annotations
@@ -105,7 +98,6 @@ async def run_autoflow(
     else:
         all_templates = SUMMARY_TEMPLATES
 
-    # --- transcribe -------------------------------------------------------
     emit(AutoflowStage.TRANSCRIBE, 0.05, "Транскрибация...")
     try:
         t0 = time.monotonic()
@@ -141,7 +133,6 @@ async def run_autoflow(
         emit(AutoflowStage.TRANSCRIBE, 1.0, "Пустая транскрипция")
         return result
 
-    # --- summary ----------------------------------------------------------
     if not include_summary:
         emit(AutoflowStage.SKIPPED, 0.4, "Саммари отключено", skipped_stage=AutoflowStage.SUMMARY)
     else:
@@ -172,7 +163,6 @@ async def run_autoflow(
                 result.errors.append(f"Саммари: {e}")
                 emit(AutoflowStage.SUMMARY, 0.6, f"Саммари пропущено: {e}")
 
-    # --- insights ---------------------------------------------------------
     if not include_insights:
         emit(AutoflowStage.SKIPPED, 0.65, "Инсайты отключены", skipped_stage=AutoflowStage.INSIGHTS)
     else:
@@ -192,7 +182,6 @@ async def run_autoflow(
             result.errors.append(f"Инсайты: {e}")
             emit(AutoflowStage.INSIGHTS, 0.75, f"Инсайты пропущены: {e}")
 
-    # --- mindmap ----------------------------------------------------------
     if not include_mindmap:
         emit(AutoflowStage.SKIPPED, 0.8, "Майндмэп отключён", skipped_stage=AutoflowStage.MINDMAP)
     else:

@@ -1,105 +1,15 @@
-"""Shared WebSocket session protocol: first-frame auth + bounded binary streaming.
+"""Shared authentication and bounded uploads for Autoflow and Live.
 
-Used by both WS endpoints (``/api/autoflow/ws`` and ``/api/live-hints/ws``).
+The first text frame carries the access JWT. Query tokens are forbidden.
+Check Origin before accepting; authenticate once, so an active session can
+finish after token expiry. OutboundChannel serializes replies and assigns seq.
 
-Protocol version 1
-==================
+Autoflow: acknowledge the declared byte count, then accept exactly that many
+binary bytes into a private file. Live alternates JSON controls and tagged
+audio (1 = microphone, 2 = tab); v2 also checks sequence numbers.
 
-Handshake
----------
-1. The client connects WITHOUT credentials in the URL. Supplying ``?token=``
-   is rejected with close code 4400 to prevent downgrade to query-string auth.
-2. The Origin header (browser handshakes only) is validated: absent Origin
-   (non-browser clients) is allowed — first-frame auth still applies;
-   same-origin (Origin scheme+host matches the request's own Host header,
-   http/https matching ws/wss) is allowed; anything else must be listed in
-   ``WS_ALLOWED_ORIGINS`` or is rejected with 4400.
-3. The server accepts the transport.
-3. Within ``WS_AUTH_TIMEOUT_SECONDS`` (default 10 s) the client must send ONE
-   TEXT frame of at most 64 KiB::
-
-       {"type": "auth", "token": "<access JWT>", "protocol": 1}
-
-4. The server validates the JWT (signature, expiry, ``type == "access"``) and
-   performs a fresh DB lookup: the user must exist and be active.
-   Authentication happens ONCE at connection acceptance — an accepted
-   long-running session MAY finish after the token expires.
-5. The server replies ``{"type": "auth_ok", "protocol": 1, "seq": 1}``; every
-   server->client JSON message afterwards carries a strictly monotonic ``seq``.
-
-Close codes
------------
-=====  ===============================================================
-Code   Meaning
-====== ===============================================================
-4400   Bad protocol shape/version (incl. query-string token downgrade,
-       disallowed Origin)
-4401   Auth failure (missing/malformed frame, bad/expired token, unknown user)
-4403   Authenticated user exists but is inactive
-4408   Auth frame not received within the timeout
-4413   Payload too large (frame, declared size, or cumulative cap)
-====== ===============================================================
-
-File upload mode (autoflow)
----------------------------
-After ``auth_ok`` the client sends ONE TEXT header frame::
-
-    {"type": "meta", "bytes": <int>, "filename": "...", ...arbitrary config}
-
-``bytes`` must satisfy ``0 < bytes <= WS_MAX_TOTAL_BYTES``. The server
-acknowledges with ``{"type": "ack", "meta_ok": true, "bytes": N, "seq": n}``
-and then accepts BINARY frames only, appended to a mode-0600 tempfile with
-prefix ``ds_ws_`` until exactly ``bytes`` have arrived. Per-frame size is
-bounded by ``WS_MAX_FRAME_BYTES``; exceeding the declared size deletes the
-tempfile and closes with 4413. Any TEXT frame during the upload closes with
-4400. When the declared size is reached the router resumes its stage logic
-and MUST finish with a terminal event.
-
-Streaming mode (live hints)
----------------------------
-Mixed TEXT control frames (``session_config``, ``brief_update``,
-``hint_feedback``, ``hint_request``) and BINARY audio frames. A binary audio
-frame is ``[source_tag: 1 byte (1=mic, 2=tab)][webm/opus bytes...]`` — the
-tag makes every chunk self-describing. Per-frame and cumulative audio caps
-use the same env knobs as upload mode; violations close with 4413.
-
-Outbound ordering contract
---------------------------
-All server->client messages go through :class:`OutboundChannel` (one bounded
-queue + one sender task, monotonic ``seq``). A terminal event
-(``type: "complete" | "error"``) is enqueued last and awaited before the
-socket close. On disconnect/error the sender task is cancelled and joined;
-send failures after disconnect are logged at DEBUG, never swallowed silently.
-
-Env knobs (read per connection)
--------------------------------
-=========================  ======================================
-Variable                   Default
-=========================  ======================================
-WS_AUTH_TIMEOUT_SECONDS    10
-WS_MAX_FRAME_BYTES         1048576
-WS_MAX_TOTAL_BYTES         MAX_UPLOAD_SIZE_MB * 1 MiB (default 2048)
-WS_ALLOWED_ORIGINS         (empty; comma-separated extra allowed Origins)
-=========================  ======================================
-
-Example
-=======
->>> async def handler(ws: WebSocket):                       # doctest: +SKIP
-...     async with ws_db_session() as db:
-...         identity = await authenticate_websocket(ws, db)
-...     if identity is None:
-...         return
-...     channel = OutboundChannel(ws)
-...     await channel.start()
-...     await channel.send({"type": "auth_ok", "protocol": 1})
-...     try:
-...         upload = BinaryUpload(ws, channel=channel)
-...         meta = await upload.receive_meta()
-...         if meta is None or not await upload.receive_binary():
-...             return
-...         await channel.close_terminal({"type": "complete"})
-...     finally:
-...         await channel.shutdown()
+Close codes: 4400 protocol/origin, 4401 authentication, 4403 inactive user,
+4408 handshake timeout, 4413 size limit. See README.md and docs/design/live-streaming.md.
 """
 
 from __future__ import annotations
@@ -206,13 +116,8 @@ _DEFAULT_ORIGIN_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
 
 def _origin_allowed(ws: WebSocket) -> bool:
-    """Origin policy for browser WebSocket handshakes (SEC-M5).
-
-    Allow when the Origin header is absent (non-browser clients — they still
-    face first-frame auth), when it is same-origin (scheme+host matches the
-    request's own Host header, ``http``/``https`` mapping to ``ws``/``wss``),
-    or when it is listed in the comma-separated ``WS_ALLOWED_ORIGINS`` env
-    allowlist (read at call time so deployments/tests can adjust it).
+    """Allow absent Origin, same-origin HTTP(S) or a configured WS_ALLOWED_ORIGINS entry.
+    First-frame authentication is mandatory even without a browser Origin.
     """
     origin = (ws.headers.get("origin") or "").strip()
     if not origin:

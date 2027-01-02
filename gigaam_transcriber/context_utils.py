@@ -1,9 +1,4 @@
-"""
-Утилиты для оценки и управления контекстом LLM.
-
-Единый модуль для оценки токенов, расчёта бюджетов контекста,
-разбиения текста на чанки и поиска релевантных чанков.
-"""
+"""Оценка токенов, бюджет контекста LLM, разбиение текста и поиск чанков."""
 
 import logging
 import re
@@ -12,10 +7,6 @@ from typing import Optional
 import tiktoken
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Модельные лимиты контекста
-# ---------------------------------------------------------------------------
 
 _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "gpt-4.1": 1_047_576,
@@ -34,18 +25,14 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
 
 _FALLBACK_CONTEXT_LIMIT = 128_000
 
-# ---------------------------------------------------------------------------
-# Русские стоп-слова для find_relevant_chunks
-# ---------------------------------------------------------------------------
-
 _RUSSIAN_STOPWORDS = frozenset({
     "и", "в", "на", "с", "что", "это", "как", "не", "но", "он",
     "она", "они", "мы", "вы", "тут", "где", "когда", "для", "по",
     "из", "за", "от", "до", "о", "а", "к", "у", "же", "ли", "бы",
-    "это", "так", "да", "нет", "ещё", "еще", "тоже", "или",
+    "так", "да", "нет", "ещё", "еще", "тоже", "или",
     "только", "уже", "был", "была", "были", "будет", "будут",
     "может", "можно", "нужно", "надо", "вот", "все", "всё",
-    "кто", "что", "какой", "какая", "какие", "чей", "чейто",
+    "кто", "какой", "какая", "какие", "чей", "чейто",
 })
 
 _ENGLISH_STOPWORDS = frozenset({
@@ -61,20 +48,11 @@ _ENGLISH_STOPWORDS = frozenset({
 })
 
 
-# ---------------------------------------------------------------------------
-# Оценка токенов
-# ---------------------------------------------------------------------------
-
-
 def estimate_tokens(text: str) -> int:
-    """Кириллица-осознанная оценка количества токенов.
+    """Оценить число токенов по составу текста.
 
-    - Кириллические символы: 1 token ≈ 2 chars
-    - Латинские символы: 1 token ≈ 4 chars
-    - Прочие символы: 1 token ≈ 3 chars
-
-    Returns:
-        Оценочное количество токенов.
+    Один токен соответствует примерно 2 кириллическим,
+    4 латинским или 3 прочим символам.
     """
     if not text:
         return 0
@@ -91,7 +69,6 @@ def estimate_tokens(text: str) -> int:
         else:
             other += 1
 
-    # Weighted: cyrillic/2 + latin/4 + other/3
     total = cyrillic / 2 + latin / 4 + other / 3
     return int(total) if total > 0 else 0
 
@@ -125,37 +102,24 @@ def estimate_tokens_accurate(text: str, model: str) -> int:
     return estimate_tokens(text)
 
 
-# ---------------------------------------------------------------------------
-# Лимит контекста модели
-# ---------------------------------------------------------------------------
-
-
 def get_model_context_limit(model: str) -> int:
-    """Вернуть размер контекстного окна модели.
+    """Вернуть размер контекстного окна по имени или префиксу модели.
 
     Если модель неизвестна, вернуть консервативное значение 128000.
     """
     if not model:
         return _FALLBACK_CONTEXT_LIMIT
 
-    # Normalize: strip version suffix after last colon/dot for partial matches
     model_lower = model.lower().strip()
 
-    # Direct lookup
     if model_lower in _MODEL_CONTEXT_LIMITS:
         return _MODEL_CONTEXT_LIMITS[model_lower]
 
-    # Prefix matching (e.g. "gpt-4o-mini-2024-07-18" → "gpt-4o-mini")
     for key, limit in _MODEL_CONTEXT_LIMITS.items():
         if model_lower.startswith(key):
             return limit
 
     return _FALLBACK_CONTEXT_LIMIT
-
-
-# ---------------------------------------------------------------------------
-# Расчёт бюджета контекста
-# ---------------------------------------------------------------------------
 
 
 def get_context_budget(
@@ -167,22 +131,18 @@ def get_context_budget(
 ) -> dict:
     """Рассчитать доступный контекстный бюджет.
 
-    Args:
-        model: Имя LLM-модели.
-        system_prompt: Системный промпт.
-        text: Основной текст (транскрипция).
-        history: История сообщений чата (опционально).
-        max_tokens: Максимальные выходные токены модели (опционально).
+    Резерв на ответ задаётся в max_tokens (по умолчанию 20% от лимита),
+    но не превышает 30% лимита.
 
-    Returns:
-        Dict с ключами:
-        - total: полный лимит контекста модели
-        - used_prompt: токены system_prompt
-        - used_text: токены text
-        - used_history: токены history
-        - output_reserve: зарезервированные токены для ответа
-        - available: доступные токены
-        - needs_compression: bool (True если used >= 50% от total)
+    Ключи результата:
+    - total: полный лимит контекста модели
+    - used_prompt: токены system_prompt
+    - used_text: токены text
+    - used_history: токены history
+    - output_reserve: зарезервированные токены для ответа
+    - available: доступные токены
+    - needs_compression: True, если промпт, текст и история занимают
+      не менее 50% лимита
     """
     total = get_model_context_limit(model)
     used_prompt = estimate_tokens_accurate(system_prompt, model) if model else estimate_tokens(system_prompt)
@@ -211,11 +171,6 @@ def get_context_budget(
     }
 
 
-# ---------------------------------------------------------------------------
-# Разбиение текста на чанки
-# ---------------------------------------------------------------------------
-
-
 def _count_tokens(text: str, model: Optional[str] = None) -> int:
     if model:
         return estimate_tokens_accurate(text, model)
@@ -230,15 +185,10 @@ def split_into_chunks(
 ) -> list[str]:
     """Разбить текст на чанки по границам предложений с перекрытием.
 
-    Args:
-        text: Исходный текст.
-        max_tokens: Максимум токенов на чанк.
-        overlap_sentences: Количество предложений перекрытия.
-        model: Опционально — имя модели для точной оценки токенов
-               через estimate_tokens_accurate.
-
-    Returns:
-        Список чанков. Если текст короткий — один элемент.
+    Если указан model, токены оцениваются через estimate_tokens_accurate.
+    Пустая строка даёт пустой список. Текст в пределах max_tokens
+    возвращается одним чанком. Если длинный текст не делится на
+    несколько предложений, он разбивается по словам.
     """
     if not text or not text.strip():
         return [text] if text else []
@@ -246,7 +196,6 @@ def split_into_chunks(
     if _count_tokens(text, model) <= max_tokens:
         return [text]
 
-    # Split by sentence boundaries: `.`, `!`, `?`, `\n`
     sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
     sentences = [s for s in sentences if s.strip()]
 
@@ -278,11 +227,6 @@ def split_into_chunks(
     return chunks
 
 
-# ---------------------------------------------------------------------------
-# Поиск релевантных чанков
-# ---------------------------------------------------------------------------
-
-
 def _extract_keywords(text: str) -> set[str]:
     """Извлечь ключевые слова из текста.
 
@@ -307,18 +251,9 @@ def find_relevant_chunks(
     query: str,
     max_chunks: int = 3,
 ) -> list[str]:
-    """Найти чанки, наиболее релевантные запросу.
+    """Вернуть до max_chunks чанков по убыванию числа общих ключевых слов.
 
-    Использует простой keyword matching: извлечь слова из query,
-    найти чанки с наибольшим совпадением.
-
-    Args:
-        chunks: Список текстовых чанков.
-        query: Поисковый запрос.
-        max_chunks: Максимум возвращаемых чанков.
-
-    Returns:
-        Список релевантных чанков, отсортированных по релевантности.
+    Если в запросе нет ключевых слов, вернуть первые max_chunks чанков.
     """
     if not chunks or not query or not query.strip():
         return chunks[:max_chunks]

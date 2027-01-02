@@ -1,15 +1,9 @@
-"""
-LLM-суммаризация транскрипций с поддержкой шаблонов.
-
-Предоставляет LLMClient для работы с OpenAI-совместимыми API,
-шаблоны промптов и генерацию саммари с map-reduce для длинных текстов.
-"""
+"""Создание пересказов по шаблонам с поэтапным объединением длинных записей."""
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -23,7 +17,6 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 from gigaam_transcriber.context_utils import (
-    estimate_tokens,
     get_model_context_limit,
     split_into_chunks,
 )
@@ -37,10 +30,6 @@ from gigaam_transcriber.summary_context import (
 )
 
 logger = logging.getLogger("gigaam_transcriber.llm")
-
-# ---------------------------------------------------------------------------
-# Конфигурация по умолчанию
-# ---------------------------------------------------------------------------
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "glm-5-turbo"
@@ -76,10 +65,6 @@ def get_available_models() -> list[str]:
 def _default_api_key() -> str:
     return os.getenv("LLM_API_KEY", os.getenv("OPENAI_API_KEY", ""))
 
-
-# ---------------------------------------------------------------------------
-# Шаблоны суммаризации
-# ---------------------------------------------------------------------------
 
 _DND_RECAP_RULES = (
     "Ты — летописец игровой группы Dungeons & Dragons (ДнД). "
@@ -278,10 +263,6 @@ SUMMARY_TEMPLATES: dict[str, dict[str, str]] = {
 }
 
 
-# ---------------------------------------------------------------------------
-# LLM-клиент
-# ---------------------------------------------------------------------------
-
 
 @dataclass
 class LLMClientConfig:
@@ -344,13 +325,8 @@ class LLMClient:
         return self._client
 
     def update_config(self, base_url: str, api_key: str, model: str) -> None:
-        """Обновить конфигурацию и пересоздать клиент.
-
-        Thread-safe: guarded by the same lock as lazy initialization, so a
-        concurrent ``_get_client()`` can never observe a half-built client
-        and config mutation cannot interleave with client construction.
-        In-flight calls keep their already-captured client/model references.
-        Use ``call(model_override=...)`` for per-request model selection.
+        """Replace the configuration under the client initialization lock. In-flight calls keep
+        their original client. Use model_override for a single request.
         """
         with self._lock:
             self._config.base_url = base_url or DEFAULT_BASE_URL
@@ -367,23 +343,8 @@ class LLMClient:
         *,
         require_complete: bool = False,
     ) -> str:
-        """
-        Вызов LLM API с обработкой ошибок и retry.
-
-        Args:
-            system_prompt: Системный промпт
-            user_text: Текст пользователя (транскрипция)
-            max_tokens: Максимум токенов в ответе
-            model_override: Per-call model override (thread-safe, no mutation).
-            require_complete: Reject truncated or empty summary outputs.
-
-        Returns:
-            Текстовый ответ от LLM
-
-        Raises:
-            ValueError: API key не задан
-            ConnectionError: Ошибка подключения
-            RuntimeError: Ошибка API
+        """Вызвать модель, не меняя общую конфигурацию при model_override.
+        При require_complete пустой или оборванный ответ считается ошибкой.
         """
         effective_model = model_override or self._config.model
         client = self._get_client()
@@ -541,10 +502,6 @@ class LLMClient:
             return False, f"Неизвестная ошибка: {e}"
 
 
-# ---------------------------------------------------------------------------
-# Разделение текста на части
-# ---------------------------------------------------------------------------
-
 
 def split_text(
     text: str, max_tokens: int = MAX_CHUNK_TOKENS, overlap_sentences: int = CHUNK_OVERLAP_SENTENCES
@@ -552,10 +509,6 @@ def split_text(
     """Разбить текст на чанки. Делегирует к context_utils.split_into_chunks()."""
     return split_into_chunks(text, max_tokens, overlap_sentences)
 
-
-# ---------------------------------------------------------------------------
-# Генерация саммари
-# ---------------------------------------------------------------------------
 
 
 def _call_with_budget_retry(
@@ -569,24 +522,8 @@ def _call_with_budget_retry(
     limits: SummaryLimits,
     on_retry: Callable[[], None] | None = None,
 ) -> str:
-    """One complete-output call, retried once with a larger completion budget.
-
-    Args:
-        llm_client: Configured client.
-        prompt: System instructions.
-        source: Source text or evidence.
-        model: Optional routing override.
-        output_tokens: First completion budget, including reasoning.
-        retry_output_tokens: Larger budget for the single retry, or None to fail fast.
-        limits: Capability envelope that must still fit the retried request.
-        on_retry: Progress/cancellation hook executed before the retried call.
-
-    Returns:
-        Complete model output.
-
-    Raises:
-        SummaryIncompleteError: The response is still incomplete after the retry,
-            the cause is not retryable, or no larger budget fits the context.
+    """Retry incomplete output once if a larger completion budget fits the context.
+    Otherwise raise SummaryIncompleteError. Run the cancellation hook before retrying.
     """
     effective_model = model or llm_client.config.model
     try:
@@ -619,37 +556,13 @@ def _hierarchical_reduce(
     intermediate_prompt: str | None = None,
     retry_output_tokens: int | None = None,
 ) -> str:
-    """Merge ordered summaries without double-counting source tokens.
-
-    Args:
-        chunk_summaries: Ordered intermediate summaries.
-        reduce_prompt: Instructions for final synthesis.
-        llm_client: Configured LLM client.
-        max_depth: Maximum additional reduction levels.
-        model: Optional routing override.
-        on_call: Cancellation/progress hook invoked before each call.
-        limits: Verified limits or legacy model envelope.
-        output_tokens: Completion budget.
-        intermediate_prompt: Optional evidence-preserving intermediate prompt.
-        retry_output_tokens: Optional larger budget for incomplete responses.
-
-    Returns:
-        Final summary.
-    """
+    """Merge ordered summaries without counting source tokens twice. Check cancellation before each call."""
     effective_model = model or llm_client.config.model
     if limits is None:
         total = get_model_context_limit(effective_model)
         limits = SummaryLimits(total, total, output_tokens)
     def request(prompt: str, source: str) -> str:
-        """Send a bounded reduction, with one possible completion-budget retry.
-
-        Args:
-            prompt: Reduction instructions.
-            source: Evidence to merge.
-
-        Returns:
-            Complete reduction output.
-        """
+        """Retry the reduction once if a larger completion budget fits."""
         if on_call:
             on_call()
         return _call_with_budget_retry(
@@ -701,11 +614,8 @@ def _hierarchical_reduce(
     )
 
 
-# Progress hook for background jobs: ``(stage, done, total)`` where stage is
-# "map" (chunks summarized so far) or "reduce" (merge calls so far). Called
-# from the worker thread BEFORE each LLM call — never after the last one, so a
-# cancel landing during the final call does not throw away the finished result;
-# raising inside it aborts the chain.
+# Run progress(stage, done, total) before each model call. A cancellation
+# during the last call must not discard the completed summary.
 ProgressCallback = Callable[[str, int, int], None]
 
 
@@ -726,19 +636,7 @@ def _adaptive_summary(
     progress: ProgressCallback | None,
     limits: SummaryLimits,
 ) -> str:
-    """Prefer the intact transcript; use ordered evidence chunks if oversized.
-
-    Args:
-        text: Original transcript.
-        system_prompt: User-selected summary template.
-        llm_client: Configured LLM client.
-        model: Optional routing override.
-        progress: Job progress and cancellation hook.
-        limits: Discovered or configured model limits.
-
-    Returns:
-        Complete final summary.
-    """
+    """Use the whole transcript if it fits; otherwise summarize ordered chunks."""
     effective_model = model or llm_client.config.model
     output = min(8192, limits.output_tokens, max(1, limits.context_tokens // 4))
     retry_output = min(16384, limits.output_tokens, max(1, limits.context_tokens // 3))
@@ -746,18 +644,7 @@ def _adaptive_summary(
     direct_budget = limits.text_budget(system_prompt, effective_model, output)
 
     def call_complete(prompt: str, source: str, stage: str, done: int, total: int) -> str:
-        """Call the model and retry incomplete output once if larger output fits.
-
-        Args:
-            prompt: System instructions.
-            source: Source text.
-            stage: Progress stage.
-            done: Completed work units.
-            total: Planned work units.
-
-        Returns:
-            Complete model output.
-        """
+        """Report progress before each attempt, including the optional retry."""
         report: Callable[[str, int, int], None] = progress or (lambda *_args: None)
         report(stage, done, total)
         return _call_with_budget_retry(
@@ -841,18 +728,7 @@ def _generate_summary_compute(
     model: str | None = None,
     progress: ProgressCallback | None = None,
 ) -> str:
-    """Compute a summary off the event loop with bounded context and output.
-
-    Args:
-        transcription_text: Full input text.
-        system_prompt: Summary template.
-        llm_client: Configured client.
-        model: Optional routing override.
-        progress: Progress and cancellation hook.
-
-    Returns:
-        Complete summary.
-    """
+    """Compute the summary off the event loop within the model’s input and output limits."""
     if not transcription_text.strip():
         raise ValueError("Text is empty")
     effective_model = model or llm_client.config.model
@@ -962,25 +838,8 @@ async def generate_summary(
     model: Optional[str] = None,
     progress: ProgressCallback | None = None,
 ) -> str:
-    """
-    Сгенерировать саммари транскрипции.
-
-    Template resolution (ORM access) happens on the event loop; the blocking
-    LLM compute is offloaded to a worker thread via ``asyncio.to_thread`` so
-    the loop stays responsive.
-
-    Args:
-        transcription_text: Полный текст транскрипции
-        template_key: Ключ шаблона (meeting, lecture, interview, general)
-        llm_client: Настроенный LLM-клиент
-        db: AsyncSession для доступа к БД шаблонов
-        user_id: ID пользователя для загрузки кастомных шаблонов
-        model: Per-request model override (thread-safe)
-        progress: Optional hook called from the worker thread after every
-            LLM call as ``progress(stage, done, total)``
-
-    Returns:
-        Markdown-строка с саммари
+    """Вернуть пересказ в Markdown. Шаблон читается в цикле событий, а запросы к модели
+    и проверка отмены перед каждым вызовом выполняются в рабочем потоке.
     """
     system_prompt = await resolve_summary_prompt(template_key, db, user_id)
 

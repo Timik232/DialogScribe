@@ -8,17 +8,11 @@
 
 	let { markdown = '', theme = 'light' }: { markdown: string; theme?: Theme } = $props();
 
-	// ── Markmap rendering ──
-
 	const DARK_PALETTE = ['#4FC3F7', '#81C784', '#FFB74D', '#E57373', '#BA68C8', '#4DD0E1'];
 	type ColorFn = NonNullable<IMarkmapOptions['color']>;
 
-	// Markmap.setOptions() merges by spread: an omitted key keeps the previous
-	// value and an explicit `undefined` overwrites the default. So the light theme
-	// has to pass markmap's own default color function explicitly — with
-	// `color: undefined` the layout throws "color is not a function", every node
-	// stays at 0x0 (nothing on screen, PNG/SVG export has no labels), and after a
-	// dark render the dark palette would survive a switch back to light.
+	// Markmap merges options. Restore the default color function explicitly:
+	// omitting it keeps the dark palette, while undefined breaks layout.
 	function buildMarkmapOptions(t: Theme): { duration: number; color: ColorFn } {
 		return {
 			duration: 300,
@@ -44,21 +38,15 @@
 		for (const child of node.children ?? []) sanitizeTree(child);
 	}
 
-	// markmap-view 0.18: setData() is async and lays out in a later animation frame, so the
-	// fit has to wait for it — calling fit() right after setData() measures an empty layout
-	// (every node at 0x0, and the PNG/SVG export has no labels to copy).
+	// Wait for layout before fitting or exporting; otherwise node dimensions are zero.
 	async function renderData(md: string, current: Markmap) {
 		const { root } = transformer.transform(md);
 		sanitizeTree(root as MarkmapNode);
 		await current.setData(root);
-		// the instance was destroyed (or replaced) while markmap was laying out
 		if (mm === current) await current.fit();
 	}
 
-	// (Re)create the instance whenever the <svg> appears or disappears ({#if markdown}).
-	// Effects run after mount, so no onMount render is needed. `theme` is only read
-	// through untrack() for the initial colors: a theme change must re-render, not
-	// recreate the instance.
+	// Bind the instance to the SVG, not the theme: recreating it resets pan and zoom.
 	$effect(() => {
 		const el = svgEl;
 		if (!el) return;
@@ -71,8 +59,6 @@
 		};
 	});
 
-	// The single place that re-renders: markdown, theme and mm are read synchronously
-	// here, so every change (and the mount) runs exactly one transform + layout.
 	$effect(() => {
 		const md = markdown;
 		const t = theme;
@@ -85,8 +71,6 @@
 		void renderData(md, current);
 	});
 
-	// ── Exports ──
-
 	function downloadBlob(blob: Blob, filename: string) {
 		const url = URL.createObjectURL(blob);
 		const a = document.createElement('a');
@@ -96,11 +80,8 @@
 		URL.revokeObjectURL(url);
 	}
 
-	// markmap renders node labels as HTML inside <foreignObject>, which taints the
-	// rasterization canvas in Chromium (toBlob throws SecurityError) and is not
-	// rendered by many SVG consumers. Before any export, build a portable copy of
-	// the live mindmap with native SVG <text> labels, explicit width/height/viewBox
-	// and a background rect.
+	// Convert foreignObject labels to SVG text for standalone viewers and
+	// Chromium, which otherwise blocks canvas export.
 	type PortableSvg = { svgString: string; width: number; height: number };
 
 	function buildPortableSvg(): PortableSvg | null {

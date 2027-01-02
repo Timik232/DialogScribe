@@ -204,10 +204,11 @@ class TestMindmap:
 
 
 class TestModels:
-    def test_list_models(self, client):
+    def test_list_models(self, client, monkeypatch):
+        monkeypatch.setattr("routers.analysis.LOCAL_LLM_MODELS", {"local-chat"})
         with patch(
             "routers.analysis.get_available_models",
-            return_value=["gpt-4", "claude-3", "timur_model"],
+            return_value=["gpt-4", "claude-3", "local-chat"],
         ):
             resp = client.get("/api/models")
 
@@ -217,7 +218,7 @@ class TestModels:
         assert data["models"][0]["id"] == "gpt-4"
         assert data["models"][0]["name"] == "gpt-4"
         assert data["models"][0]["local"] is False
-        assert data["models"][2]["id"] == "timur_model"
+        assert data["models"][2]["id"] == "local-chat"
         assert data["models"][2]["local"] is True
 
     def test_list_models_empty(self, client):

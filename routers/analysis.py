@@ -343,13 +343,10 @@ async def post_chat(
         raise api_error(500, "internal_error", "Internal server error") from exc
 
 
-# Модели, развёрнутые на собственном инференсе (пометка «локальная» в UI).
-# Список можно переопределить через env. По умолчанию — стабильный алиас
-# `timur_model` (группа LiteLLM, которую можно переподключить на другой бэкенд
-# одной правкой в LiteLLM, не трогая приложение), а не имя конкретной реализации.
+# Для отметки «локальная» используем стабильные алиасы, а не имена бэкендов.
 LOCAL_LLM_MODELS = {
     m.strip()
-    for m in os.getenv("LOCAL_LLM_MODELS", "timur_model").split(",")
+    for m in os.getenv("LOCAL_LLM_MODELS", "").split(",")
     if m.strip()
 }
 

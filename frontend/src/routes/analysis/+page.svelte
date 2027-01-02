@@ -27,7 +27,6 @@
 	import SummaryContent from "$lib/components/SummaryContent.svelte";
 	import MindmapViewer from "$lib/components/MindmapViewer.svelte";
 
-	// ── State ──
 
 	let models: Array<{ id: string; name: string; local?: boolean }> = $state([]);
 	let templates: Array<{ slug: string; name: string; emoji: string; is_custom: boolean }> = $state([]);
@@ -69,7 +68,6 @@
 
 	let errorMsg = $state("");
 
-	// ── Chat state ──
 
 	let chatOpen = $state(false);
 	let chatMessages = $state<Array<{ role: string; content: string }>>([]);
@@ -84,7 +82,6 @@
 		"Кратко опишите основные темы обсуждения",
 	];
 
-	// ── Derived ──
 
 	let hasTranscription = $derived(!!$transcriptionStore?.text);
 	let canGenerate = $derived(hasTranscription && llmAvailable && !summaryLoading && !mindmapLoading && !insightsLoading && !allLoading);
@@ -95,7 +92,6 @@
 	let builtInTemplates = $derived(templates.filter((t) => !t.is_custom));
 	let customTemplates = $derived(templates.filter((t) => t.is_custom));
 
-	// ── Init ──
 
 	$effect(() => {
 		loadModels();
@@ -128,7 +124,6 @@
 		}
 	}
 
-	// ── Actions ──
 
 	/** Poll the job to the end; resolves with the markdown, throws on failure. */
 	function followSummaryJob(jobId: string): Promise<string> {

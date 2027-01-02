@@ -1,12 +1,4 @@
-"""Server-side persistence helpers for transcription results.
-
-Quick-win #3 (docs/design/background-jobs.md): every finished transcription
-is stored as a ``SavedTranscription`` row on the server, so a lost HTTP
-response (mobile screen off, app killed, network drop) no longer loses the
-result — it is waiting in the user's history when they come back.
-
-The background-jobs API (routers/jobs.py) reuses the same helpers.
-"""
+"""Persist completed transcriptions independently of HTTP response delivery."""
 
 from __future__ import annotations
 

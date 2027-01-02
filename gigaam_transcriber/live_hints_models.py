@@ -1,19 +1,11 @@
-"""
-Pydantic-модели для WebSocket-сообщений и REST-полезной нагрузки
-функции «Живые подсказки» (Live Hints).
-
-Модели описывают формат обмена между клиентом и сервером:
-- Клиент → Сервер: AudioChunkMessage, SessionConfigMessage, HintFeedbackMessage
-- Сервер → Клиент: TranscriptMessage, HintMessage, ErrorMessage, StatusMessage, FeedbackAckMessage
-- REST API: HintTemplate
-"""
+"""Сообщения WebSocket и шаблоны живых подсказок."""
 
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
-# ─── Клиент → Сервер ───────────────────────────────────────────
+# Клиент → Сервер
 
 
 class AudioChunkMessage(BaseModel):
@@ -67,7 +59,7 @@ class SessionConfigMessage(BaseModel):
         return list(self.sources) if self.sources else [1, 2]
 
 
-# ─── Клиент → Сервер (Live Advisor) ─────────────────────────────
+# Клиент → Сервер (Live Advisor)
 
 
 class HintFeedbackMessage(BaseModel):
@@ -80,7 +72,7 @@ class HintFeedbackMessage(BaseModel):
     rating: Literal["like", "dislike"]
 
 
-# ─── Сервер → Клиент ───────────────────────────────────────────
+# Сервер → Клиент
 
 
 class TranscriptMessage(BaseModel):
@@ -178,7 +170,7 @@ class FeedbackAckMessage(BaseModel):
     status: Literal["recorded", "not_found"] = "recorded"
 
 
-# ─── Live v2 (pcm_stream_v2) ─────────────────────────────────────
+# Live v2 (pcm_stream_v2)
 
 
 class SourceWord(BaseModel):
@@ -243,7 +235,7 @@ class StreamErrorMessage(ErrorMessage):
     incomplete: bool = True
 
 
-# ─── REST API ───────────────────────────────────────────────────
+# REST API
 
 
 class HintTemplate(BaseModel):

@@ -1,51 +1,54 @@
 # DialogScribe
 
+Автор: Тимур Комолов. Лицензия: [MIT](LICENSE).
+
 [DialogScribe](https://github.com/Timik232/DialogScribe) — веб-приложение для транскрипции аудио и видео с анализом на базе LLM.
 
-Транскрипция выполняется через **LiteLLM-шлюз (GigaAM)**, диаризация спикеров — через **pyannote** (локально, GPU), аналитика (саммари, майндмапы, инсайты, чат) — через **OpenAI-совместимый API**.
+DialogScribe получает расшифровку через шлюз LiteLLM, разбивает запись на реплики и сохраняет результат в личной библиотеке. Для пересказов, анализа и ответов на вопросы нужен OpenAI-совместимый API. Размещение моделей зависит от настройки шлюзов.
 
 ## Возможности
 
-- **Транскрипция** аудио и видео через LiteLLM-шлюз (GigaAM, облачная ASR)
-- **Диаризация спикеров** через pyannote/speaker-diarization-3.1 (локально, NVIDIA GPU)
+- **Транскрипция** аудио и видео через LiteLLM (GigaAM)
+- **Разметка реплик** по паузам, с кластеризацией голосов или через pyannote
 - **Аналитика на базе LLM**: саммари, майндмапы, инсайты, чат с транскрипцией
 - **Веб-интерфейс** на SvelteKit с авторизацией пользователей
 - **OpenAI-совместимый API** — можно подключать любую совместимую модель (gpt-4.1, gpt-4o-mini и др.)
-- **Экспорт** в TXT, JSON, SRT, VTT, DOCX
+- **Экспорт** в TXT, JSON, SRT, VTT, DOCX и PDF
 - **Шаблоны** промптов и автопотоки (autoflow)
 - **Отслеживание использования** с лимитами для пользователей
 - **Vault Agent** для безопасного управления секретами
 
 ## Архитектура
 
+FastAPI раздаёт клиент SvelteKit, принимает файлы и ведёт фоновые задания.
+Live и автопоток используют WebSocket. Данные хранятся в PostgreSQL или SQLite,
+схемой управляет Alembic. Гибридный поиск в PostgreSQL использует pgvector.
+
+## Локальный запуск
+
+Для разработки без локальных моделей нужны Python 3.10, FFmpeg и Node.js 24.
+Для экспорта PDF требуются системные библиотеки WeasyPrint (см. `Dockerfile.dev`).
+
+```bash
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.dev.txt
+(cd frontend && npm ci && npm run build)
+export ENVIRONMENT=development HOST=127.0.0.1
+export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+python -m alembic upgrade head
+python api.py
 ```
-┌─────────────────────────────────────────────┐
-│  Frontend (SvelteKit SPA)                    │
-│  ↳ Статический билд, отдаётся FastAPI        │
-├─────────────────────────────────────────────┤
-│  Backend (FastAPI)                           │
-│  ↳ /api/transcribe — транскрипция            │
-│  ↳ /api/summary, /api/mindmap, /api/insights │
-│  ↳ /api/chat, /api/models                   │
-│  ↳ /v1/audio/transcriptions (OpenAI-формат)  │
-│  ↳ Auth, Admin, Exports, Templates, Usage    │
-├─────────────────────────────────────────────┤
-│  LiteLLM-шлюз (GigaAM, ASR)   ← облако       │
-│  OpenAI-compatible LLM API    ← облако       │
-│  pyannote diarization         ← локально, GPU│
-├─────────────────────────────────────────────┤
-│  SQLite + Alembic миграции                   │
-│  HashiCorp Vault Agent (секреты)             │
-└─────────────────────────────────────────────┘
-```
 
-## Запуск через Docker
+Откройте `http://127.0.0.1:7860`. Для первоначального входа задайте
+`ADMIN_EMAIL` и `ADMIN_PASSWORD` до запуска. Для распознавания укажите свой
+`LITELLM_URL`, `LITELLM_MODEL` и `LITELLM_API_KEY`; для анализа — `LLM_BASE_URL`,
+`LLM_MODEL` и `LLM_API_KEY`. Не передавайте реальные записи, пока не проверите
+адреса обоих сервисов. Сам `python api.py` не загружает файл `.env`.
+Без `LITELLM_URL` приложение запускается, но не отправляет аудио.
+В консоли адрес можно переопределить параметром `--asr-url`.
 
-### Требования
-
-- Docker + Docker Compose
-- NVIDIA GPU + [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html)
-- HuggingFace токен с доступом к моделям pyannote
+## Работа с записями
 
 ### Поиск и чат по встречам
 
@@ -111,7 +114,7 @@
 
 Страница `/transcribe` показывает этап, число сохранённых частей ASR и число
 спикеров после разметки. Страницу можно закрыть: при возвращении опрос
-возобновляется. После ошибки ASR кнопка «Повторить обработку» доступна
+возобновляется. После ошибки ASR или сохранения результата кнопка «Повторить обработку» доступна
 в течение 24 часов с момента отказа. Загружать аудио повторно не нужно.
 При смене режима разметки появляется предупреждение.
 
@@ -119,6 +122,8 @@
 `JOB_STORE_DIR` (по умолчанию `data/jobs`) и **один процесс API**.
 Порядок восстановления, хранение аудио и ограничения:
 [диаризация и устойчивость транскрипции](docs/design/diarization-reliability.md).
+
+## Развёртывание
 
 ### Настройка HuggingFace (для диаризации)
 
@@ -131,64 +136,28 @@
 ### Конфигурация
 
 ```bash
-cp .env.example .env
+cp .env.example .env.dev
 ```
 
-Отредактируйте `.env`:
-
-```env
-# ASR — LiteLLM-шлюз (GigaAM)
-LITELLM_API_KEY=your_litellm_api_key_here
-LITELLM_URL=https://litellm.komolov.synology.me
-LITELLM_MODEL=gigaamv3-generation
-
-# Диаризация — pyannote (локально)
-HF_TOKEN=your_huggingface_token_here
-
-# LLM — OpenAI-совместимый API
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=gpt-4.1
-LLM_MODELS=gpt-4.1,gpt-4o-mini
-LLM_API_KEY=your_openai_api_key_here
-
-# API-ключ для авторизации (опционально)
-API_KEY=your-api-key-here
-
-# Лимит загрузки (МБ, по умолчанию 2048 — единое значение с docker-compose, фронтендом и кодом)
-MAX_UPLOAD_SIZE_MB=2048
-```
+Заполните `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` и параметры шлюзов.
+Не включайте `.env.dev` в архив исходного кода.
 
 ### Сборка и запуск
 
-**Production:**
+`Dockerfile.dev` запускает только API на порту 7860, без веб-клиента, GPU и
+Vault. По умолчанию пакеты загружаются из PyPI. Для своего зеркала задайте
+`PIP_INDEX_URL` и, только при необходимости, `PIP_TRUSTED_HOST`.
 
 ```bash
-docker compose build
-docker compose up -d
+docker compose --env-file .env.dev -f docker-compose.dev.yaml build
+docker compose --env-file .env.dev -f docker-compose.dev.yaml up -d
 ```
 
-Приложение будет доступно на `http://localhost:7860`.
+Рабочий образ собирает Jenkins. В основном Compose задайте `DIALOGSCRIBE_REPOSITORY`
+без тега и digest. Привязка порта и разрешённые адреса прокси настраиваются
+через `INGRESS_*` в окружении. См. [порядок развёртывания](docs/deploy-runbook.md).
 
-**Dev-режим (порт 7860 на хост, без GPU, без Vault):**
-
-```bash
-docker compose -f docker-compose.dev.yaml up -d --build
-```
-
-**Индекс Python-пакетов в Docker-сборках:** по умолчанию зависимости ставятся через LAN-зеркало devpi (build-arg `PIP_INDEX_URL` во всех Dockerfile), поэтому обычные команды выше работают в LAN. Вне LAN передайте публичный индекс отдельным шагом `build` (у `up --build` нет `--build-arg`):
-
-```bash
-docker compose build --build-arg PIP_INDEX_URL=https://pypi.org/simple
-docker compose up -d
-
-# dev-режим
-docker compose -f docker-compose.dev.yaml build --build-arg PIP_INDEX_URL=https://pypi.org/simple
-docker compose -f docker-compose.dev.yaml up -d
-```
-
-Production-образы собирает только Jenkins.
-
-Для запуска тестов (900+ тестов, не требуют GPU/HF-токен):
+Проверки без GPU, токенов Hugging Face и внешних моделей:
 
 ```bash
 HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -q -m "not slow and not requires_gpu and not requires_hf_token and not requires_model"
@@ -196,7 +165,9 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 
 ### Vault Agent
 
-Для управления секретами используется HashiCorp Vault Agent (sidecar-контейнер). Конфигурация находится в `vault/`. Секреты (GRADIO_USERNAME, GRADIO_PASSWORD и др.) инжектируются через entrypoint.sh при старте.
+В основном Compose Vault Agent формирует JSON. При запуске `entrypoint.sh`
+импортирует только разрешённые переменные через `scripts/entrypoint_secrets.py`.
+Конфигурация `vault/` и секреты в репозиторий не входят.
 
 ## API Endpoints
 
@@ -208,6 +179,7 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | `POST /api/mindmap` | Генерация майндмапа (LLM) |
 | `POST /api/insights` | Извлечение инсайтов (LLM) |
 | `POST /api/chat` | Чат с контекстом транскрипции |
+| `POST /api/library/chat` | Вопрос по библиотеке или выборке с указанием источников |
 | `WS /api/live-hints/ws` | Live-подсказки в реальном времени (WebSocket; JWT в первом текстовом кадре; ошибки протокола — close-коды 44xx) |
 | `WS /api/autoflow/ws` | Автопоток транскрипции+аналитики (WebSocket; JWT в первом текстовом кадре; лимиты — terminal-событие `limit_exceeded`) |
 | `GET/PUT /api/settings/asr-provider` | Настройка ASR-провайдера пользователя (litellm; легаси-значения резолвятся в litellm) |
@@ -226,13 +198,13 @@ HOME=/tmp PYTHONUSERBASE=$HOME/.local JWT_SECRET=ci-test-only python -m pytest -
 | Переменная | Описание | По умолчанию |
 |------------|----------|--------------|
 | `LITELLM_API_KEY` | Ключ ASR-шлюза (fallback: `LLM_API_KEY`) | — |
-| `LITELLM_URL` | URL LiteLLM-шлюза для ASR | `https://litellm.komolov.synology.me` |
+| `LITELLM_URL` | Базовый HTTP(S)-адрес ASR-шлюза без `/v1/audio/transcriptions` | Обязателен для распознавания |
 | `LITELLM_MODEL` | Модель ASR | `gigaamv3-generation` |
 | `HF_TOKEN` | HuggingFace токен (pyannote) | — |
 | `LLM_BASE_URL` | URL OpenAI-совместимого API | `https://api.openai.com/v1` |
 | `LLM_MODEL` | Модель LLM по умолчанию | `gpt-4.1` |
 | `LLM_MODELS` | Список доступных моделей (через запятую) | `gpt-4.1,gpt-4o-mini` |
-| `LOCAL_LLM_MODELS` | Модели на собственном инференсе — пометка «(локальная)» в списке моделей UI (через запятую). Дефолт — стабильный алиас `timur_model`, а не имя конкретного бэкенда | `timur_model` |
+| `LOCAL_LLM_MODELS` | Имена или алиасы моделей с пометкой «локальная», через запятую | — |
 | `LLM_API_KEY` | Ключ API для LLM | — |
 | `SUMMARY_STRATEGY` | `auto`: полный контекст при известных лимитах; `legacy`: чанки по 3000 | `auto` |
 | `SUMMARY_MODEL_METADATA` | `auto`: запрос /model/info для хостов litellm.*; `on`: для явно настроенного шлюза; `off`: без запроса метаданных | `auto` |
@@ -303,11 +275,12 @@ DialogScribe/
 │   ├── litellm_client.py      # Клиент LiteLLM-шлюза (GigaAM)
 │   └── ...
 ├── alembic/                   # Миграции БД
-├── vault/                     # Конфигурация Vault Agent
-├── data/                      # SQLite база данных (runtime)
+├── services/live-asr/         # Опциональная служба потокового распознавания
 └── tests/                     # Тесты
 ```
 
 ## Лицензия
 
-MIT License
+DialogScribe распространяется по [лицензии MIT](LICENSE). Сторонние материалы имеют собственные условия:
+[веса GigaAM VAD](gigaam_transcriber/_weights/README.md) и
+[тестовый фрагмент LibriSpeech](tests/fixtures/README.md).

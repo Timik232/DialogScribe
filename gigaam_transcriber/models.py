@@ -48,13 +48,8 @@ class User(Base):
 
 
 class RefreshSession(Base):
-    """Server-side state for one issued refresh token (Task 7).
-
-    Keyed by the SHA-256 hex of the JWT ``jti`` claim — raw refresh tokens
-    are never persisted. A row is "live" while ``revoked_at`` is NULL and
-    ``expires_at`` is in the future; ``rotated_to_hashed_jti`` links a
-    rotated token to its successor so a replayed (already-used) token can
-    revoke the whole descendant chain.
+    """Store only the hash of the refresh token's jti. A session must be unexpired and
+    unrevoked; the successor link lets replay detection revoke the entire chain.
     """
 
     __tablename__ = "refresh_sessions"
@@ -203,14 +198,7 @@ class TranscriptionCheckpoint(Base):
 
 
 class TranscriptionJob(Base):
-    """Server-side background transcription job (docs/design/background-jobs.md).
-
-    A job owns its input file on a durable volume for the whole processing
-    window: it is created by ``POST /api/jobs``, processed by an asyncio task
-    independent of any client connection, and its result is persisted into
-    ``saved_transcriptions`` on completion. Clients poll ``GET /api/jobs/{id}``
-    — losing the connection (screen off, app killed) no longer loses the work.
-    """
+    """A transcription job owns its input on durable storage independently of the client connection."""
 
     __tablename__ = "transcription_jobs"
 

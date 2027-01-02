@@ -1,35 +1,12 @@
-"""Live ``pcm_stream_v2`` session that commits on pauses with the regular (offline) ASR model.
+"""Decode PCM16 on pauses without a streaming ASR sidecar.
 
-No sidecar and no streaming decoder. Every source keeps the PCM16 received since its last commit:
+Each source retains its uncommitted audio. A preview replaces the previous
+draft; only committed text reaches hints and storage. Pause and stop barriers
+wait for the in-flight call so a draft cannot race a commit.
 
-* once per ``preview_interval`` the whole buffer is decoded through the ASR provider and sent as a
-  draft that *replaces* the previous draft of that source (``PreviewMessage.replace``), so a growing
-  phrase is re-read with its full left context instead of being stitched word by word;
-* the buffer is committed — decoded whole, with full attention context — when a pause of
-  ``min_pause_ms`` follows at least ``min_segment_ms`` of audio, when a pause lasts three times
-  that (whatever was said is committed short), or when the buffer reaches ``max_segment_ms``
-  (cut in the middle of a pause that runs into the cap, else at the quietest frame of the last
-  five seconds).
-
-Committed text is the only thing that reaches transcript, hints and save, exactly like the commits
-of :class:`~gigaam_transcriber.live_stream_session.LiveStreamSession`; drafts never do.
-
-
-Nothing waits on the provider inside the loop that takes packets: every draft and every commit is
-decoded in a task of its own (one per source at a time), so a slow answer never lets the packet
-queue overflow, and a ``pause``/``stop`` barrier first waits for the call in flight: it never
-commits the same audio twice and never commits under a draft that is still being decoded.
-
-Quiet/loud is the rule of the adapter's pause splitter (``app/pause_split.py``), fed with the last
-15 s of 10 ms frame levels instead of a whole upload: an Otsu split into quiet and loud classes
-gives the floor (10th percentile when at least a tenth of the frames are quiet, else the quiet
-class mean), the threshold sits 35 % of the way from that floor to the 90th percentile, dips
-shorter than 150 ms inside speech are closed and speech islands shorter than 80 ms are dropped.
-When the classes lie closer than ``min_range_db`` no frame counts as a pause and only the cap
-commits; when additionally the 90th percentile is below -70 dBFS there is no signal at all. Levels
-are relative on purpose: far-field speech sits around -55 dBFS and must not read as silence. The
-buffer is never trimmed: pieces concatenate back to the audio exactly, as in offline splitting.
-Buffers without a single frame of speech are dropped at the cap, never decoded.
+Relative thresholds distinguish far-field speech from silence. At the length
+cap, split inside a pause or at the quietest recent frame without trimming
+samples. See docs/design/live-pause-commit.md for the pause rules.
 """
 
 from __future__ import annotations
@@ -290,7 +267,6 @@ class PauseCommitSession:
         self._flushing = False  # a barrier owns the buffers: the loops start no provider call
         self._reporting: asyncio.Task | None = None
 
-    # ── lifecycle ──────────────────────────────────────────────────────────────
 
     @property
     def accepting_audio(self) -> bool:
@@ -324,10 +300,8 @@ class PauseCommitSession:
             if task is not current:
                 pending = await reap(task, cancel=False, pending=pending)
         if reporting is not None and reporting is not current:
-            # A failure's last word reaches the client before the channel is shut down. The report
-            # is waited for directly, not through with_timeout: a host cancelling this close a
-            # second time meanwhile gets its cancellation back as ``pending``, as from reap above.
-            # Raised here, it would leave aclose() and skip the router's own channel shutdown.
+            # Defer a second cancellation until the router has closed the channel.
+            # The terminal error must reach the client before shutdown.
             try:
                 done, _ = await asyncio.wait({reporting}, timeout=REPORT_TIMEOUT_SECONDS)
             except asyncio.CancelledError as exc:
@@ -342,7 +316,6 @@ class PauseCommitSession:
                     reporting.exception()  # retrieved: no "exception was never retrieved" later
         return pending
 
-    # ── audio in ───────────────────────────────────────────────────────────────
 
     def accept(self, source_name: str | None, audio: bytes) -> None:
         """Validate one binary frame ``[tag][u32 LE seq][PCM16LE]`` and queue it."""
@@ -395,7 +368,6 @@ class PauseCommitSession:
         source.next_seq += 1
         return tag, pcm
 
-    # ── the per-source loop ────────────────────────────────────────────────────
 
     async def _run(self, source: _Source) -> None:
         """Take packets as fast as they arrive: nothing here waits on the ASR provider."""
@@ -659,7 +631,6 @@ class PauseCommitSession:
             ).model_dump()
         )
 
-    # ── barriers ───────────────────────────────────────────────────────────────
 
     def submit(self, kind: str) -> None:
         """Queue ``pause``/``stop``/``resume`` behind any barrier already queued."""
@@ -745,7 +716,6 @@ class PauseCommitSession:
             )
             await self._commit(source, cut, patient=True)
 
-    # ── failure ────────────────────────────────────────────────────────────────
 
     def _fail(self, code: str, message: str) -> None:
         if self._closed or self.flow == _FAILED:

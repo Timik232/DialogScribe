@@ -7,10 +7,11 @@ name = "gigaam-transcriber"
 version = "0.1.0"
 description = "Микробиблиотека для транскрипции аудио/видео на базе LiteLLM-шлюза (GigaAM) с диаризацией спикеров"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE", "gigaam_transcriber/_weights/LICENSE.gigaam"]
 requires-python = ">=3.10"
 authors = [
-    {name = "GigaAM Transcriber"}
+    {name = "Тимур Комолов"}
 ]
 keywords = [
     "transcription",
@@ -26,7 +27,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

@@ -34,14 +34,14 @@ class TestValidJson:
         secrets = tmp_path / "secrets.json"
         secrets.write_text(
             '{"JWT_SECRET": "abc123", "DATABASE_URL": "pg://x", '
-            '"WS_ALLOWED_ORIGINS": "https://diar.komolov.synology.me"}',
+            '"WS_ALLOWED_ORIGINS": "https://client.example.org"}',
             encoding="utf-8",
         )
         result = run_shim(secrets)
         assert result.returncode == 0
         assert result.stdout == (
             "JWT_SECRET='abc123'\nDATABASE_URL='pg://x'\n"
-            "WS_ALLOWED_ORIGINS='https://diar.komolov.synology.me'\n"
+            "WS_ALLOWED_ORIGINS='https://client.example.org'\n"
         )
         assert result.stderr == ""
 

@@ -20,6 +20,10 @@ from gigaam_transcriber.litellm_client import LiteLLMASRClient
 
 
 class TestLiteLLMRetries:
+    @pytest.fixture(autouse=True)
+    def gateway(self, monkeypatch):
+        monkeypatch.setenv("LITELLM_URL", "https://asr.example.org")
+
     @pytest.mark.parametrize(("status", "retries", "calls"), [(502, 1, 3), (502, 0, 1), (403, 1, 1)])
     def test_segment_failure_is_bounded(self, monkeypatch, status, retries, calls):
         client = LiteLLMASRClient(max_retries=retries)

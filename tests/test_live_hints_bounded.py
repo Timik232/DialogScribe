@@ -341,6 +341,7 @@ class TestRetrySingleOwner:
         assert len(calls) == 1
 
     def test_provider_retries_exactly_configured_attempts(self, monkeypatch):
+        monkeypatch.setenv("LITELLM_URL", "https://asr.example.org")
         import httpx
 
         from gigaam_transcriber.litellm_client import LiteLLMASRClient
