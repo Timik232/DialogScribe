@@ -136,11 +136,11 @@ class TestAuthEndpointLimits:
 class TestIndependenceAndRecovery:
     def test_second_ip_unaffected(self, client):
         for _ in range(6):
-            _login(client, headers={"X-Forwarded-For": "10.0.0.1"})
-        blocked = _login(client, headers={"X-Forwarded-For": "10.0.0.1"})
+            _login(client, headers={"X-Forwarded-For": "192.0.2.1"})
+        blocked = _login(client, headers={"X-Forwarded-For": "192.0.2.1"})
         assert blocked.status_code == 429
 
-        other = _login(client, headers={"X-Forwarded-For": "10.0.0.2"})
+        other = _login(client, headers={"X-Forwarded-For": "192.0.2.2"})
         assert other.status_code == 401
 
     def test_refill_recovery(self, client, monkeypatch):

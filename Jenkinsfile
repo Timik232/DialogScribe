@@ -19,21 +19,42 @@ pipeline {
     environment {
         PYTHON_IMAGE = "dialogscribe-ci-python:${BUILD_NUMBER}"
         APP_IMAGE = "dialogscribe-ci-app:${BUILD_NUMBER}"
-        PIP_INDEX_URL = 'http://192.168.1.48:3141/root/pypi/+simple/'
-        PIP_EXTRA_INDEX_URL = 'https://pypi.org/simple/'
         NPM_CONFIG_REGISTRY = 'https://registry.npmjs.org'
         JWT_SECRET = 'ci-test-only'
-        HOST_WORKSPACE = '/DATA/AppData/jenkins/home/workspace/dialogscribe-ci'
     }
 
     stages {
         stage('Clean checkout') {
             steps {
+                script {
+                    // The Docker daemon may see a different path from the Jenkins agent.
+                    def settings = sh(returnStdout: true, script: '''
+                        set +x
+                        file="$JENKINS_HOME/pipelines/dialogscribe-ci/build.env"
+                        if [ -r "$file" ]; then
+                            grep -E '^(DIALOGSCRIBE_HOST_WORKSPACE|PIP_INDEX_URL|PIP_TRUSTED_HOST)=' "$file" || :
+                        fi
+                    ''')
+                    for (String line : settings.readLines()) {
+                        def value = line.substring(line.indexOf('=') + 1)
+                        if (line.startsWith('DIALOGSCRIBE_HOST_WORKSPACE=') && !env.DIALOGSCRIBE_HOST_WORKSPACE) {
+                            env.DIALOGSCRIBE_HOST_WORKSPACE = value
+                        } else if (line.startsWith('PIP_INDEX_URL=') && !env.PIP_INDEX_URL) {
+                            env.PIP_INDEX_URL = value
+                        } else if (line.startsWith('PIP_TRUSTED_HOST=') && !env.PIP_TRUSTED_HOST) {
+                            env.PIP_TRUSTED_HOST = value
+                        }
+                    }
+                    env.HOST_WORKSPACE = env.DIALOGSCRIBE_HOST_WORKSPACE ?: env.WORKSPACE
+                }
                 sh '''
+                    set -eu
+                    marker=$(mktemp .checkout-XXXXXXXX)
+                    trap 'rm -f -- "$marker"' EXIT
                     docker run --rm \
-                        -v "$HOST_WORKSPACE:/w" \
+                        --mount "type=bind,src=$HOST_WORKSPACE,dst=/w" \
                         alpine:3 \
-                        sh -c "chown -R $(id -u):$(id -g) /w && find /w -mindepth 1 -maxdepth 1 -exec rm -rf {} +"
+                        sh -c "test -f /w/$marker && chown -R $(id -u):$(id -g) /w && find /w -mindepth 1 -maxdepth 1 -exec rm -rf {} +"
                 '''
                 sh '''
                     set -eu
@@ -92,7 +113,7 @@ pipeline {
             steps {
                 sh '''
                     NOCACHE_FLAG="$(cat .ci-artifacts/nocache-flag)"
-                    docker build $NOCACHE_FLAG -f ci/Dockerfile.python -t "$PYTHON_IMAGE" .
+                    docker build $NOCACHE_FLAG --build-arg PIP_INDEX_URL --build-arg PIP_TRUSTED_HOST -f ci/Dockerfile.python -t "$PYTHON_IMAGE" .
                 '''
             }
         }
@@ -212,7 +233,7 @@ pipeline {
             steps {
                 sh '''
                     NOCACHE_FLAG="$(cat .ci-artifacts/nocache-flag)"
-                    docker build $NOCACHE_FLAG -t "$APP_IMAGE" .
+                    docker build $NOCACHE_FLAG --build-arg PIP_INDEX_URL --build-arg PIP_TRUSTED_HOST -t "$APP_IMAGE" .
                 '''
             }
         }

@@ -27,7 +27,6 @@ from .summarizer import LLMClient
 
 logger = logging.getLogger(__name__)
 
-# --- Constants ---
 
 CONTEXT_WINDOW_TOKENS = 3000  # ~3 minutes of speech
 HINT_CATEGORIES = ["argumentative", "navigational"]
@@ -113,7 +112,6 @@ class LiveHintsBounds:
             status_interval=_env_float("LIVE_HINTS_STATUS_INTERVAL", 5.0),
         )
 
-# --- Hint Templates ---
 
 HINT_TEMPLATES: dict[str, dict[str, str]] = {
     "negotiation": {
@@ -218,7 +216,6 @@ HINT_TEMPLATES: dict[str, dict[str, str]] = {
 }
 
 
-# --- Placeholder Classes & Functions ---
 
 class AudioAdapter:
     """Per-session audio processing adapter: WebM → ASR transcription.
@@ -252,25 +249,10 @@ class AudioAdapter:
         return text or ""
 
     async def process_chunk_bytes(self, raw_bytes: bytes, source: str) -> str:
-        """Convert raw WebM audio to WAV via ffmpeg and send to ASR.
+        """Convert MediaRecorder fragments to self-contained WAV files for the ASR gateway.
 
-        MediaRecorder with timeslice produces partial WebM fragments that lack
-        proper container headers, causing the ASR gateway to reject them.
-        Converting to WAV via ffmpeg produces a valid, self-contained audio
-        file.
-
-        The ffmpeg subprocess and file IO run in a worker thread
-        (:func:`asyncio.to_thread`) so the event loop is never blocked.
-
-        Args:
-            raw_bytes: Raw WebM audio bytes.
-            source: Identifier for the audio source (e.g. participant name).
-
-        Returns:
-            Transcribed text.
-
-        Raises:
-            ASRError: If transcription via ASR service fails.
+        WebM chunks may lack container headers. Run FFmpeg and file I/O off the event
+        loop and propagate transcription failures as ASRError.
         """
         text, _ = await self._process_chunk(raw_bytes, source)
         return text
@@ -291,6 +273,7 @@ class AudioAdapter:
             else:
                 wav_bytes = await asyncio.to_thread(self._decode_to_wav, raw_bytes, frame_timing)
             if wav_bytes is None:
+                self.invalid_chunks += 1
                 return "", None
             verdict = self._check_wav(wav_bytes)
             if verdict == "invalid":
@@ -407,17 +390,7 @@ def generate_hints(
     llm_client: LLMClient,
     context_text: str = "",
 ) -> list[dict[str, str]]:
-    """Generate argumentative and navigational hints for a live conversation.
-
-    Args:
-        transcript: Current transcript text.
-        template_key: Key into HINT_TEMPLATES (e.g. "negotiation").
-        llm_client: LLMClient instance for calling the LLM.
-        context_text: Optional prior context to prepend.
-
-    Returns:
-        Combined list of argumentative and navigational hint dicts.
-    """
+    """Generate both argumentative and navigational hints for the current conversation."""
     template = HINT_TEMPLATES[template_key]
 
     full_text = f"{context_text}\n\n{transcript}" if context_text else transcript
@@ -449,19 +422,7 @@ def _normalize_hint(item: dict[str, object]) -> dict[str, str]:
 
 
 def truncate_to_window(text: str, max_tokens: int = CONTEXT_WINDOW_TOKENS, model: Optional[str] = None) -> str:
-    """Truncate transcript to fit within max_tokens, keeping the most recent text.
-
-    Uses a sliding window approach: if the text exceeds the token limit,
-    words are dropped from the beginning until the remaining text fits.
-
-    Args:
-        text: Full transcript text.
-        max_tokens: Maximum allowed token count.
-        model: Optional model name for accurate token estimation.
-
-    Returns:
-        Truncated text that fits within the token budget.
-    """
+    """Drop the oldest words first to keep the latest context within the token budget."""
     _estimate = lambda t: estimate_tokens_accurate(t, model) if model else estimate_tokens(t)
 
     if _estimate(text) <= max_tokens:
@@ -481,17 +442,7 @@ def truncate_to_window(text: str, max_tokens: int = CONTEXT_WINDOW_TOKENS, model
 
 
 def parse_hints_response(llm_response: str) -> list[dict[str, str]]:
-    """Parse LLM response into a list of hint dicts.
-
-    Attempts, in order:
-    1. Direct JSON parse of the response
-    2. Extract JSON from markdown code blocks (```json ... ```)
-    3. Fallback: treat each non-empty line as a hint
-
-    Returns:
-        List of dicts with keys: hint_type, text, priority.
-        Empty list if nothing could be parsed.
-    """
+    """Parse JSON, then fenced JSON, then one hint per nonempty line. Return an empty list if no hints remain."""
     try:
         data = json.loads(llm_response)
         if isinstance(data, list):

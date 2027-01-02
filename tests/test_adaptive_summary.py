@@ -38,7 +38,7 @@ def configured_limits(monkeypatch: pytest.MonkeyPatch) -> None:
         "SUMMARY_MODEL_LIMITS",
         json.dumps(
             {
-                "timur_model": {
+                "local-chat": {
                     "context_tokens": 393216,
                     "input_tokens": 262144,
                     "output_tokens": 131072,
@@ -56,7 +56,7 @@ def make_client() -> LLMClient:
     Returns:
         Client with a mocked completion call.
     """
-    client = LLMClient(LLMClientConfig(model="timur_model", base_url="http://test", api_key="test"))
+    client = LLMClient(LLMClientConfig(model="local-chat", base_url="http://test", api_key="test"))
     client.call = MagicMock(return_value="Финальный пересказ")
     return client
 
@@ -84,10 +84,10 @@ def test_long_transcript_passed_intact(hours: int, template: str) -> None:
 def test_split_preserves_long_lines() -> None:
     """Preserve every source character and strictly bound oversized lines."""
     source = "Спикер 1: " + "слово " * 4000 + "\nСпикер 2: " + "я" * 10000
-    pieces = split_bounded(source, 512, "timur_model")
+    pieces = split_bounded(source, 512, "local-chat")
     assert "".join(pieces) == source
     assert len(pieces) > 2
-    assert all(token_count(piece, "timur_model") <= 512 for piece in pieces)
+    assert all(token_count(piece, "local-chat") <= 512 for piece in pieces)
 
 
 def test_adaptive_map_reduce(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -99,7 +99,7 @@ def test_adaptive_map_reduce(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(
         "SUMMARY_MODEL_LIMITS",
         json.dumps(
-            {"timur_model": {"context_tokens": 18000, "input_tokens": 16000, "output_tokens": 4000}}
+            {"local-chat": {"context_tokens": 18000, "input_tokens": 16000, "output_tokens": 4000}}
         ),
     )
     client = make_client()
@@ -111,8 +111,8 @@ def test_adaptive_map_reduce(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all("перечень фактов" in call.args[0] for call in calls[:-1])
     limits = SummaryLimits(18000, 16000, 4000)
     for call in calls:
-        assert token_count(call.args[1], "timur_model") <= limits.text_budget(
-            call.args[0], "timur_model", call.kwargs["max_tokens"]
+        assert token_count(call.args[1], "local-chat") <= limits.text_budget(
+            call.args[0], "local-chat", call.kwargs["max_tokens"]
         )
 
 
@@ -153,11 +153,11 @@ def test_gateway_uses_minimum_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     response.json.return_value = {
         "data": [
             {
-                "model_name": "timur_model",
+                "model_name": "local-chat",
                 "model_info": {"max_input_tokens": 262144, "max_output_tokens": 131072},
             },
             {
-                "model_name": "timur_model",
+                "model_name": "local-chat",
                 "model_info": {"max_input_tokens": 64000, "max_output_tokens": 8000},
             },
             {"model_name": "other", "model_info": {}},
@@ -165,7 +165,7 @@ def test_gateway_uses_minimum_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     get = MagicMock(return_value=response)
     monkeypatch.setattr(httpx, "get", get)
-    assert resolve_limits("timur_model", "https://litellm.example/v1", "test") == SummaryLimits(
+    assert resolve_limits("local-chat", "https://litellm.example/v1", "test") == SummaryLimits(
         64000, 64000, 8000
     )
     assert get.call_args.args[0] == "https://litellm.example/model/info"
@@ -181,7 +181,7 @@ def test_gateway_unavailable_retains_legacy(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("SUMMARY_MODEL_METADATA", "on")
     monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
     monkeypatch.setattr(httpx, "get", MagicMock(side_effect=httpx.ConnectError("unavailable")))
-    assert resolve_limits("timur_model", "http://test/v1", "test") is None
+    assert resolve_limits("local-chat", "http://test/v1", "test") is None
 
 
 def test_reduce_does_not_double_count_input() -> None:
@@ -190,8 +190,8 @@ def test_reduce_does_not_double_count_input() -> None:
     summaries = ["Факт. " * 900, "Событие. " * 900]
     limits = SummaryLimits(16000, 16000, 4096)
     combined = "\n\n---\n\n".join(summaries)
-    budget = limits.text_budget("Шаблон.", "timur_model", 4096)
-    size = token_count(combined, "timur_model")
+    budget = limits.text_budget("Шаблон.", "local-chat", 4096)
+    size = token_count(combined, "local-chat")
     assert budget // 2 < size <= budget
     _hierarchical_reduce(summaries, "Шаблон.", client, limits=limits)
     client.call.assert_called_once()
@@ -259,8 +259,8 @@ def test_uneven_reduce_groups_fit() -> None:
     _hierarchical_reduce(summaries, "Шаблон.", client, limits=limits)
     assert client.call.call_count > 1
     for call in client.call.call_args_list:
-        assert token_count(call.args[1], "timur_model") <= limits.text_budget(
-            call.args[0], "timur_model", 4096
+        assert token_count(call.args[1], "local-chat") <= limits.text_budget(
+            call.args[0], "local-chat", 4096
         )
 
 
@@ -279,8 +279,8 @@ def test_legacy_override(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_literal_special_tokens_are_counted() -> None:
     """Treat text resembling tokenizer special tokens as ordinary transcript."""
     text = "Реплика: <|endoftext|> <|fim_prefix|>"
-    assert token_count(text, "timur_model") > 0
-    assert "".join(split_bounded(text, 12, "timur_model")) == text
+    assert token_count(text, "local-chat") > 0
+    assert "".join(split_bounded(text, 12, "local-chat")) == text
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +441,7 @@ def _client_rejecting_with(status: int, message: str) -> LLMClient:
         Client with a mocked OpenAI transport.
     """
     client = LLMClient(
-        LLMClientConfig(api_key="test", model="timur_model", base_url="http://test/v1", max_retries=0)
+        LLMClientConfig(api_key="test", model="local-chat", base_url="http://test/v1", max_retries=0)
     )
     client._client = MagicMock()
     request = httpx.Request("POST", "http://test/v1/chat/completions")
@@ -530,13 +530,13 @@ def test_invalid_configured_values_are_logged(monkeypatch: pytest.MonkeyPatch, c
     _legacy_env(monkeypatch)
     monkeypatch.setenv(
         "SUMMARY_MODEL_LIMITS",
-        json.dumps({"timur_model": {"context_tokens": 393216, "input_tokens": 262144, "output_tokens": 400000}}),
+        json.dumps({"local-chat": {"context_tokens": 393216, "input_tokens": 262144, "output_tokens": 400000}}),
     )
     with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "http://test", "test") is None
+        assert resolve_limits("local-chat", "http://test", "test") is None
     msgs = _logged(caplog, logging.WARNING)
     assert len(msgs) == 1
-    assert "SUMMARY_MODEL_LIMITS" in msgs[0] and "timur_model" in msgs[0]
+    assert "SUMMARY_MODEL_LIMITS" in msgs[0] and "local-chat" in msgs[0]
 
 
 def test_invalid_configured_json_logs_exactly_one_warning(
@@ -551,7 +551,7 @@ def test_invalid_configured_json_logs_exactly_one_warning(
     monkeypatch.setenv("SUMMARY_MODEL_METADATA", "off")
     monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "not json")
     with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "http://test", "test") is None
+        assert resolve_limits("local-chat", "http://test", "test") is None
     msgs = _logged(caplog, logging.WARNING)
     assert msgs == ["Invalid SUMMARY_MODEL_LIMITS configuration"]
 
@@ -571,7 +571,7 @@ def test_configured_entry_for_another_model_is_silent(
         json.dumps({"gpt-4": {"context_tokens": 8000, "input_tokens": 8000, "output_tokens": 1000}}),
     )
     with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "http://test", "test") is None
+        assert resolve_limits("local-chat", "http://test", "test") is None
     assert _logged(caplog, logging.WARNING) == []
 
 
@@ -588,16 +588,16 @@ def test_deployment_without_output_limit_is_logged(
     monkeypatch.setenv("SUMMARY_MODEL_LIMITS", "{}")
     rows = [
         {
-            "model_name": "timur_model",
+            "model_name": "local-chat",
             "model_info": {"max_input_tokens": 262144, "max_tokens": 393216},
         }
     ]
     monkeypatch.setattr(httpx, "get", _gateway_rows(rows))
     with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "https://litellm.test/v1", "test") is None
+        assert resolve_limits("local-chat", "https://litellm.test/v1", "test") is None
     msgs = _logged(caplog, logging.WARNING)
     assert len(msgs) == 1
-    assert "timur_model" in msgs[0] and "max_output_tokens" in msgs[0]
+    assert "local-chat" in msgs[0] and "max_output_tokens" in msgs[0]
 
 
 def test_unknown_strategy_and_metadata_mode_are_logged(
@@ -615,7 +615,7 @@ def test_unknown_strategy_and_metadata_mode_are_logged(
     get = _gateway_rows([])
     monkeypatch.setattr(httpx, "get", get)
     with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "https://litellm.test/v1", "test") is None
+        assert resolve_limits("local-chat", "https://litellm.test/v1", "test") is None
     msgs = _logged(caplog, logging.WARNING)
     assert any("SUMMARY_STRATEGY" in m for m in msgs)
     assert any("SUMMARY_MODEL_METADATA" in m for m in msgs)
@@ -635,10 +635,10 @@ def test_blank_switches_mean_defaults_silently(
     monkeypatch.setenv("SUMMARY_MODEL_METADATA", "")
     monkeypatch.setenv(
         "SUMMARY_MODEL_LIMITS",
-        json.dumps({"timur_model": {"context_tokens": 393216, "input_tokens": 262144, "output_tokens": 131072}}),
+        json.dumps({"local-chat": {"context_tokens": 393216, "input_tokens": 262144, "output_tokens": 131072}}),
     )
     with caplog.at_level(logging.WARNING, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "http://test", "test") == SummaryLimits(
+        assert resolve_limits("local-chat", "http://test", "test") == SummaryLimits(
             393216, 262144, 131072
         )
     assert _logged(caplog, logging.WARNING) == []
@@ -656,6 +656,6 @@ def test_non_root_base_url_path_is_logged(monkeypatch: pytest.MonkeyPatch, caplo
     get = _gateway_rows([])
     monkeypatch.setattr(httpx, "get", get)
     with caplog.at_level(logging.INFO, logger="gigaam_transcriber.llm"):
-        assert resolve_limits("timur_model", "https://litellm.example/api/v1", "test") is None
+        assert resolve_limits("local-chat", "https://litellm.example/api/v1", "test") is None
     assert get.call_args.args[0] == "https://litellm.example/api/model/info"
     assert any("model/info" in r.getMessage() for r in caplog.records)

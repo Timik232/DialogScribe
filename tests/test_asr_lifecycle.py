@@ -153,6 +153,7 @@ class TestSingleLoopOwnership:
         assert result.text == " ".join(f"spy-text-chunk_{i}" for i in range(5))
 
     def test_litellm_operation_creates_exactly_one_client(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("LITELLM_URL", "https://asr.example.org")
         created: list[httpx.AsyncClient] = []
         loops_seen: set[int] = set()
         state = {"in_flight": 0, "peak": 0}

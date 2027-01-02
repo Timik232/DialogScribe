@@ -226,10 +226,7 @@ async def autoflow_ws(ws: WebSocket):
             )
             return
 
-        # A transport disconnect (screen off, app killed, network drop) is NOT
-        # a user cancellation: the work keeps running and the result is
-        # persisted so it can be picked up later. Only an explicit
-        # {"type": "cancel"} control frame cancels.
+        # Only an explicit cancel frame stops the job. A disconnect still allows autosave.
         cancelled = asyncio.Event()
         client_gone = asyncio.Event()
 

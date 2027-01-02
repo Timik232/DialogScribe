@@ -1,14 +1,7 @@
-"""Bounded in-memory token-bucket rate limiting for abuse-prone endpoints.
+"""Per-process token buckets keyed by client IP or authenticated user ID.
 
-Single-process by design (SQLite deployment, no external infra): per
-``(bucket, identity)`` token buckets in a module-level dict, capped and
-pruned so memory stays bounded. Identities are client IPs for anonymous
-endpoints and ``user:<id>`` for authenticated ones. Exceeding a bucket
-raises 429 with a ``Retry-After`` header and a generic body.
-
-Limits are tunable per bucket via ``RATE_LIMIT_<BUCKET>`` (requests per
-minute, capacity equals the rate) read at call time, so tests and ops can
-adjust without reloading.
+RATE_LIMIT_<BUCKET> sets both capacity and refill per minute. Throttled
+requests receive HTTP 429 with Retry-After. Workers do not share counters.
 """
 
 import math

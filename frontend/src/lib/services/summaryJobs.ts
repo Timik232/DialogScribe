@@ -1,12 +1,4 @@
-/**
- * Background summary jobs (docs/design/summary-long-request-timeout.md, variant C).
- *
- * `POST /api/summary/jobs` returns at once; the chain of LLM calls runs on the
- * server and the page polls for status and result. Nothing is persisted on the
- * server (owner's decision 2026-11-29): the job lives in process memory, so a
- * container restart loses it (404 on the next poll) and the only pointer to a
- * running job is the record in localStorage (see `rememberActiveSummaryJob`).
- */
+/** The browser remembers a job reference across reloads. The server keeps results in memory and returns 404 after a restart. */
 import { fetchApi } from "$lib/services/api";
 import { JobPoller, isTerminal } from "$lib/services/jobs";
 import type { SummaryLayout } from "$lib/services/summaryLayout";
@@ -157,14 +149,7 @@ export interface SummaryJobWatch {
 	stop(): void;
 }
 
-/**
- * Poll a job until it ends.
- *
- * Network errors never end the watch: the job keeps running on the server for
- * tens of minutes, so the poller backs off and retries and the remembered job
- * id stays in place for a later reload. Only a terminal status (result or
- * failure) or a 404 (server restarted — jobs are in memory) ends it.
- */
+/** Retry transport errors without forgetting the job ID. Only a terminal status or 404 ends polling. */
 export function watchSummaryJob(
 	jobId: string,
 	onUpdate?: (job: SummaryJobStatus) => void,

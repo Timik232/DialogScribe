@@ -1,12 +1,4 @@
-"""
-Модуль обработки аудио для транскрипции.
-
-Обеспечивает:
-- Конвертацию аудио в оптимальный формат (16kHz, mono, PCM)
-- Извлечение аудио из видео файлов
-- Получение информации о медиафайлах
-- Разбиение аудио по тишине
-"""
+"""Подготовка аудио к распознаванию: извлечение дорожки, преобразование в PCM и поиск пауз."""
 
 import json
 import importlib
@@ -226,15 +218,7 @@ class AudioProcessor:
         return cls.is_audio_file(path) or cls.is_video_file(path)
 
     def get_duration(self, path: Path | str) -> float:
-        """
-        Получить длительность медиафайла в секундах.
-
-        Args:
-            path: Путь к файлу
-
-        Returns:
-            Длительность в секундах
-        """
+        """Вернуть длительность записи в секундах."""
         path = Path(path)
 
         if not self._ffprobe_path:
@@ -271,7 +255,7 @@ class AudioProcessor:
             return float(info.duration)
         except Exception as e:
             raise AudioProcessingError(
-                f"Не удалось определить длительность файла", file_path=str(path), cause=e
+                "Не удалось определить длительность файла", file_path=str(path), cause=e
             )
 
     def get_media_info(self, path: Path | str) -> dict[str, Any]:
@@ -331,20 +315,10 @@ class AudioProcessor:
         channels: Optional[int] = None,
         denoise: str = "none",
     ) -> Path:
-        """
-        Нормализация аудио в формат, оптимальный для транскрипции.
+        """Записать 16-битный PCM WAV (по умолчанию моно, 16 кГц).
 
-        Конвертирует в: 16kHz, mono, 16-bit PCM WAV
-
-        Args:
-            input_path: Входной файл
-            output_path: Выходной файл (если None, создаётся временный)
-            sample_rate: Частота дискретизации (по умолчанию 16000)
-            channels: Количество каналов (по умолчанию 1 - mono)
-            denoise: Уровень шумоподавления: "none", "light" (anlmdn), "medium" (afftdn)
-
-        Returns:
-            Путь к нормализованному файлу
+        Без output_path создаётся временный файл. Для подавления шума
+        light использует anlmdn, medium — afftdn.
         """
         input_path = Path(input_path)
         sample_rate = sample_rate or self.SAMPLE_RATE
@@ -397,16 +371,8 @@ class AudioProcessor:
         output_path: Optional[Path | str] = None,
         normalize: bool = True,
     ) -> Path:
-        """
-        Извлечение аудио из видео файла.
-
-        Args:
-            video_path: Путь к видео
-            output_path: Путь для сохранения аудио (если None, создаётся временный)
-            normalize: Нормализовать аудио для транскрипции (16kHz, mono)
-
-        Returns:
-            Путь к извлечённому аудио файлу
+        """Извлечь аудиодорожку, при normalize привести её к моно, 16 кГц.
+        Без output_path создаётся временный файл.
         """
         video_path = Path(video_path)
 
@@ -463,19 +429,7 @@ class AudioProcessor:
         input_path: Path | str,
         output_path: Optional[Path | str] = None,
     ) -> Path:
-        """
-        Подготовка файла для транскрипции.
-
-        Автоматически определяет тип файла (audio/video) и
-        конвертирует в формат, оптимальный для транскрипции.
-
-        Args:
-            input_path: Входной файл (аудио или видео)
-            output_path: Выходной файл (опционально)
-
-        Returns:
-            Путь к подготовленному WAV файлу
-        """
+        """Подготовить WAV для распознавания из аудио или видео."""
         input_path = Path(input_path)
 
         if self.is_video_file(input_path):
@@ -505,24 +459,12 @@ class AudioProcessor:
         keep_silence: int = 200,  # мс
         max_segment_seconds: float = 15.0,
     ) -> List[Tuple[float, float]]:
-        """
-        Разбиение аудио по паузам (тишине).
+        """Вернуть интервалы речи (начало, конец) в секундах.
 
-        Args:
-            audio_path: Путь к аудио файлу
-            min_silence_len: Минимальная длина тишины для разбиения (мс)
-            silence_thresh: Порог тишины в дБ. ``None`` (по умолчанию) —
-                адаптивный порог: dBFS записи минус 16 дБ (но не тише −40).
-                Фиксированный −40 не находил ни одной паузы на записях
-                с фоновым шумом/музыкой (dBFS −15), и гибридная диаризация
-                деградировала в один спикер на весь файл.
-            keep_silence: Сколько тишины оставлять в начале/конце сегментов (мс)
-            max_segment_seconds: Сверхдлинные непрерывные участки речи без
-                пауз режутся на куски не длиннее этого, чтобы кластеризация
-                гибрида получала различимые эмбеддинги спикеров.
-
-        Returns:
-            Список кортежей (start, end) в секундах
+        Длительность пауз и отступы задаются в миллисекундах. Без явного порога
+        берём уровень записи минус 16 дБ, но не ниже −40 дБ: фиксированный порог
+        пропускает паузы на шумных записях. Длинные участки делим и без пауз,
+        чтобы не смешивать голоса в одном эмбеддинге.
         """
         try:
             AudioSegment = importlib.import_module("pydub").AudioSegment
@@ -652,17 +594,7 @@ class AudioProcessor:
         start: float,
         end: float,
     ) -> np.ndarray:
-        """
-        Загрузка сегмента аудио.
-
-        Args:
-            audio_path: Путь к аудио файлу
-            start: Начало сегмента (секунды)
-            end: Конец сегмента (секунды)
-
-        Returns:
-            NumPy массив с аудио данными
-        """
+        """Загрузить участок между start и end (секунды) в массив NumPy."""
         try:
             sf = importlib.import_module("soundfile")
         except ImportError:

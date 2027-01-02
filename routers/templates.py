@@ -11,7 +11,6 @@ from gigaam_transcriber.database import get_db
 from gigaam_transcriber.models import User
 from gigaam_transcriber.summarizer import SUMMARY_TEMPLATES
 from gigaam_transcriber.template_manager import TemplateManager
-from routers._helpers import logger
 
 router = APIRouter(prefix="/api", tags=["templates"])
 

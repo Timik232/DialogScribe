@@ -1,14 +1,8 @@
-"""Two-level LLM Cascade for Live Advisor Agent.
-
-Layer 1 (Classifier): Fast/cheap model classifies transcript fragment
-  → neutral / objection / price_question / competitor_mention / clarification / commitment_signal / silence
-Layer 2 (Advisor): Strong model generates structured hint ONLY for significant events.
-"""
+"""Classify transcript fragments before requesting advice for significant events."""
 
 import json
 import logging
 import os
-import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -24,7 +18,6 @@ DEFAULT_CLASSIFIER_MODEL = os.getenv("LLM_CLASSIFIER_MODEL", "")
 DEFAULT_ADVISOR_MODEL = os.getenv("LLM_ADVISOR_MODEL", "")
 
 
-# ─── Layer 1: Classification ────────────────────────────────────
 
 
 CLASSIFIER_SYSTEM_PROMPT = """Ты — классификатор фрагментов B2B-продажного диалога.
@@ -45,7 +38,6 @@ CLASSIFIER_SYSTEM_PROMPT = """Ты — классификатор фрагмен
 Ответь ТОЛЬКО JSON: {"classification": "<category>", "confidence": 0.0-1.0, "excerpt": "<фраза>"}"""
 
 
-# ─── Layer 2: Advisory ──────────────────────────────────────────
 
 
 ADVISOR_SYSTEM_PROMPT = """Ты — live-советник менеджера B2B-продаж. Менеджер сейчас на звонке с клиентом. Дай ОДНУ короткую, конкретную подсказку.
@@ -141,15 +133,7 @@ class LLMCascade:
         context_summary: str,
         feedback_bias: str = "",
     ) -> Optional[Hint]:
-        """Layer 2: Generate a structured hint.
-
-        Args:
-            fragment: The classified transcript fragment
-            context_summary: Accumulated context from SessionAccumulator
-            feedback_bias: Feedback bias text from Accumulator
-
-        Returns Hint or None on error.
-        """
+        """Generate a hint from the classified fragment and session context, or return None on error."""
         if not fragment or not fragment.strip():
             return None
 

@@ -12,6 +12,8 @@ venv/
 # Git
 .git/
 .gitignore
+.ci-artifacts/
+.omo/
 
 # IDE
 .vscode/

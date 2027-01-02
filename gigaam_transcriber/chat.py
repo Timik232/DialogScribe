@@ -1,9 +1,4 @@
-"""
-Chat with transcript: Q&A over transcription text with citation support.
-
-LLM-модуль для ответов на вопросы по транскрипции с цитированием.
-Поддерживает длинные транскрипции через сжатие контекста.
-"""
+"""Ответы по расшифровке с цитатами и сжатием длинного контекста."""
 
 import hashlib
 import logging
@@ -24,10 +19,6 @@ from gigaam_transcriber.context_utils import (
 
 logger = logging.getLogger(__name__)
 
-# ---------------------------------------------------------------------------
-# System prompt
-# ---------------------------------------------------------------------------
-
 CHAT_SYSTEM_PROMPT = """\
 You are a helpful assistant that answers questions based on a transcript of an audio/video recording.
 
@@ -47,10 +38,6 @@ CHUNK_SUMMARY_PROMPT = """\
 - Временные метки если есть
 
 Ответ на русском, 3-5 предложений."""
-
-# ---------------------------------------------------------------------------
-# Chunk summary cache (bounded: max entries + TTL, thread-safe)
-# ---------------------------------------------------------------------------
 
 DEFAULT_CHAT_CACHE_MAX_ENTRIES = 64
 DEFAULT_CHAT_CACHE_TTL_SECONDS = 3600.0
@@ -125,10 +112,6 @@ def reset_chunk_summary_cache() -> None:
         _chunk_summary_cache.clear()
 
 
-# ---------------------------------------------------------------------------
-# Compressed context helpers
-# ---------------------------------------------------------------------------
-
 
 def _create_chunk_summaries(
     text: str,
@@ -196,10 +179,6 @@ def _build_compressed_context(
 
     return "\n".join(parts)
 
-
-# ---------------------------------------------------------------------------
-# Main chat function
-# ---------------------------------------------------------------------------
 
 
 def chat_with_transcript(

@@ -58,12 +58,11 @@ exact scan on small or selective scopes.
    the index size and the time to restore a fresh backup on the staging
    clone. A stock PostgreSQL image without the extension files cannot run
    the vector path or restore an indexed dump.
-2. Use a separate supervised SSH reverse socket from the host running TEI
-   to `isolated-services-01`, following the private GPU link pattern.
-   The forwarding argument on the host is
-   `-R /srv/vm-data/ds-live-io/tei.sock:127.0.0.1:8031`.
-   For BGE use `-R /srv/vm-data/ds-live-io/bge.sock:127.0.0.1:8032`.
-   The latter uses Arch's private `bge-p100` forward to Debian.
+2. Use a supervised SSH transport to the application VM. On the forwarding
+   host configure `APP_VM`, `SOCKET_DIR`, `TEI_HOST`, `TEI_PORT`, `BGE_HOST`
+   and `BGE_PORT`. The two reverse forwards are:
+   `-R "${SOCKET_DIR}/tei.sock:${TEI_HOST}:${TEI_PORT}"` and
+   `-R "${SOCKET_DIR}/bge.sock:${BGE_HOST}:${BGE_PORT}"`.
    Use a dedicated private directory or bind the existing transport directory
    where already authorized. Ensure only the web service UID can use the
    socket. On reconnect recreate the socket with the same permissions;

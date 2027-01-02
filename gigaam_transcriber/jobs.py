@@ -1,17 +1,7 @@
-"""Background transcription jobs — service layer.
+"""Transcriptions run in the API process, independently of client connections.
 
-Implements docs/design/background-jobs.md phase 1: transcription runs in a
-server-side asyncio task whose state lives in the ``transcription_jobs``
-table, decoupled from any client connection. Clients submit ``POST /api/jobs``
-and poll ``GET /api/jobs/{id}``; a disconnect (screen off, app killed) does
-not cancel or lose the work, and the finished result is auto-saved into
-``saved_transcriptions`` so it appears in the history.
-
-Concurrency model: one asyncio task per job in the API process (MVP — no
-external queue). A module-level semaphore bounds concurrent transcriptions
-(GPU/ASR protection); extra jobs wait in ``queued`` state. Job input files
-live under ``JOB_STORE_DIR`` (data volume). Interrupted jobs can resume
-after a restart; ASR failures retain their input and checkpoint for 24 hours.
+A semaphore limits concurrency. The database tracks progress; JOB_STORE_DIR
+holds inputs for restart recovery and retains retryable failures for 24 hours.
 """
 
 from __future__ import annotations
@@ -49,6 +39,8 @@ _MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "2"))
 _CLEANUP_INTERVAL_SECONDS = 300
 _RETRY_TTL = timedelta(hours=24)
 _ASR_ERROR_STAGE = "asr_error"
+_SAVE_ERROR_STAGE = "save_error"
+_RETRYABLE_FAILURE_STAGES = (_ASR_ERROR_STAGE, _SAVE_ERROR_STAGE)
 _PUBLIC_PROGRESS_KEYS = ("parts_done", "parts_total", "effective_mode", "speaker_count", "warning")
 _job_semaphore: asyncio.Semaphore | None = None
 _task_registry: dict[str, asyncio.Task[None]] = {}
@@ -218,7 +210,7 @@ def job_status_payload(job: TranscriptionJob) -> dict[str, Any]:
 def _has_retry_window(job: TranscriptionJob) -> bool:
     return (
         job.status == "failed"
-        and job.stage == _ASR_ERROR_STAGE
+        and job.stage in _RETRYABLE_FAILURE_STAGES
         and bool(job.input_path)
         and job.finished_at is not None
         and job.finished_at > datetime.utcnow() - _RETRY_TTL
@@ -241,7 +233,7 @@ async def retry_job(job_id: str, user_id: str, transcriber: Any) -> Transcriptio
                 TranscriptionJob.id == job_id,
                 TranscriptionJob.user_id == user_id,
                 TranscriptionJob.status == "failed",
-                TranscriptionJob.stage == _ASR_ERROR_STAGE,
+                TranscriptionJob.stage == job.stage,
                 TranscriptionJob.finished_at == job.finished_at,
                 TranscriptionJob.finished_at > datetime.utcnow() - _RETRY_TTL,
                 TranscriptionJob.input_path == job.input_path,
@@ -258,7 +250,7 @@ async def retry_job(job_id: str, user_id: str, transcriber: Any) -> Transcriptio
 
 
 async def cancel_job(job_id: str, user_id: str) -> dict[str, Any]:
-    """Cancel live work or discard a retained ASR failure."""
+    """Cancel live work or discard a retained failure."""
     async with async_session_factory() as db:
         stmt = (
             update(TranscriptionJob)
@@ -268,7 +260,7 @@ async def cancel_job(job_id: str, user_id: str) -> dict[str, Any]:
                 or_(
                     TranscriptionJob.status.in_(("queued", "processing")),
                     (TranscriptionJob.status == "failed")
-                    & (TranscriptionJob.stage == _ASR_ERROR_STAGE),
+                    & TranscriptionJob.stage.in_(_RETRYABLE_FAILURE_STAGES),
                 ),
             )
             .values(
@@ -292,14 +284,14 @@ async def _cleanup_terminal_job(job: TranscriptionJob) -> None:
     if job.id in _running_jobs or not job.input_path or _has_retry_window(job):
         return
     async with async_session_factory() as db:
-        if job.stage == _ASR_ERROR_STAGE:
+        if job.stage in _RETRYABLE_FAILURE_STAGES:
             # Race an already-started retry in the database, before unlinking.
             expired = await db.scalar(
                 update(TranscriptionJob)
                 .where(
                     TranscriptionJob.id == job.id,
                     TranscriptionJob.status == "failed",
-                    TranscriptionJob.stage == _ASR_ERROR_STAGE,
+                    TranscriptionJob.stage == job.stage,
                     or_(
                         TranscriptionJob.finished_at.is_(None),
                         TranscriptionJob.finished_at <= datetime.utcnow() - _RETRY_TTL,
@@ -352,14 +344,14 @@ async def _remove_abandoned_uploads() -> None:
 
 
 async def clean_up_jobs() -> None:
-    """Retry unfinished artifact cleanup and expire old ASR failures."""
+    """Retry unfinished artifact cleanup and expire old retained failures."""
     async with async_session_factory() as db:
         jobs = (await db.scalars(
             select(TranscriptionJob).where(
                 TranscriptionJob.status.in_(TranscriptionJob.TERMINAL_STATUSES),
                 TranscriptionJob.input_path != "",
                 or_(
-                    TranscriptionJob.stage != _ASR_ERROR_STAGE,
+                    TranscriptionJob.stage.notin_(_RETRYABLE_FAILURE_STAGES),
                     TranscriptionJob.finished_at.is_(None),
                     TranscriptionJob.finished_at <= datetime.utcnow() - _RETRY_TTL,
                 ),
@@ -497,7 +489,6 @@ async def _process_job(job: TranscriptionJob, transcriber: Any, checkpoint: JobC
         "status": "completed", "stage": "done", "progress": 1.0, "result": result_payload,
         "finished_at": datetime.utcnow(),
     }
-    saved_id: str | None = None
     try:
         async with async_session_factory() as db:
             saved = await persist_transcription_result(
@@ -508,28 +499,25 @@ async def _process_job(job: TranscriptionJob, transcriber: Any, checkpoint: JobC
                 filename=job.input_filename,
             )
             saved_id = saved.id if saved is not None else None
-            # Publish history and completion together. If DELETE won while
-            # generating the title, closing the session rolls back the insert.
+            # Only the worker that wins completion can record usage. If DELETE
+            # won during title generation, closing the session rolls back history.
             if not await update_job(job_id, session=db, **completion, saved_transcription_id=saved_id):
                 return
-            await db.commit()
-        if saved_id is None:
-            logger.warning("Job %s produced no persistable text", job_id)
-    except Exception:
-        logger.exception("Job %s: auto-save failed", job_id)
-        saved_id = None
-        if not await update_job(job_id, **completion):
-            return
-
-    duration_minutes = (result.duration or 0.0) / 60
-    try:
-        async with async_session_factory() as db:
-            await track_usage(db, user_id, "transcription_minutes", duration_minutes)
+            await track_usage(db, user_id, "transcription_minutes", (result.duration or 0.0) / 60)
             await track_usage(db, user_id, "file_upload", 1.0)
             await db.commit()
-    except Exception:
-        logger.exception("Job %s: usage tracking failed", job_id)
+    except Exception as exc:
+        # A dropped commit acknowledgement need not imply rollback. Only a
+        # still-processing job may become retryable; never replay a committed one.
+        logger.error("Final save for job %s raised %s", job_id, type(exc).__name__)
+        await update_job(
+            job_id, status="failed", stage=_SAVE_ERROR_STAGE,
+            error="Не удалось сохранить результат обработки.", finished_at=datetime.utcnow(),
+        )
+        return
 
+    if saved_id is None:
+        logger.warning("Job %s produced no persistable text", job_id)
     logger.info(
         "Job %s completed in %.1fs (saved_transcription=%s)",
         job_id,

@@ -1,11 +1,4 @@
-"""
-Основной класс GigaAMTranscriber — фасад для работы с LiteLLM ASR-шлюзом.
-
-Обеспечивает:
-- Транскрипцию аудио и видео файлов любой длительности
-- Опциональную диаризацию спикеров
-- Различные форматы вывода
-"""
+"""Распознавание аудио и видео с необязательной разметкой спикеров."""
 
 from __future__ import annotations
 
@@ -24,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
-from .asr_provider import get_asr_provider
+from .asr_provider import gateway_url, get_asr_provider
 from .audio_processor import AudioProcessor
 from .data_models import (
     DiarizationMode,
@@ -136,20 +129,9 @@ ASR_CHUNK_CONCURRENCY = _env_int("ASR_CHUNK_CONCURRENCY", _CHUNK_CONCURRENCY_DEF
 
 
 class _ProviderSession:
-    """Sync↔async bridge owning ONE provider for ONE transcription operation.
-
-    Contract (fixes CQ-H2 — the shared AsyncClient crossing loops/threads):
-
-    - Async-native providers (LiteLLM) execute every method on a single
-      dedicated event loop owned by this session. That loop is the only place
-      the provider's ``httpx.AsyncClient`` is created, used and closed, so a
-      client never crosses loops or worker threads.
-    - Sync providers are called directly on the calling thread, and via
-      ``asyncio.to_thread`` when reached through async dispatch.
-    - Chunk fan-out runs under a bounded semaphore (async providers) or a
-      bounded ThreadPoolExecutor (sync providers); result order is preserved.
-    - ``close()`` runs exactly once — even on failure or cancellation — and
-      swallows provider close errors so the original error survives.
+    """One provider per transcription. Async clients are created, used and closed on
+    a dedicated event loop. Sync calls run directly or in a worker for async dispatch.
+    Bounded parallelism preserves chunk order; close errors never mask the original failure.
     """
 
     def __init__(self, provider: Any, checkpoint: JobCheckpoint | None = None) -> None:
@@ -327,10 +309,8 @@ class GigaAMTranscriber:
         chunk_duration: float = CHUNK_DURATION_SEC,
         min_request_interval: float = 1.0,
     ) -> None:
-        self.api_key = api_key or os.getenv("LITELLM_API_KEY", os.getenv("LLM_API_KEY", ""))
-        self.asr_url = asr_url or os.getenv(
-            "LITELLM_URL", "https://litellm.komolov.synology.me"
-        )
+        self.api_key = api_key or os.getenv("LITELLM_API_KEY") or os.getenv("LLM_API_KEY", "")
+        self.asr_url = gateway_url(asr_url)
         self.asr_model = asr_model or os.getenv("LITELLM_MODEL", "gigaamv3-generation")
         _ = proxy  # сохранён для совместимости подписи; прокси больше не используется
         self.hf_token = hf_token or os.getenv("HF_TOKEN")
@@ -568,7 +548,9 @@ class GigaAMTranscriber:
             "max_speakers": max_speakers,
         }
 
-        provider = get_asr_provider(provider_preference)
+        provider = get_asr_provider(
+            provider_preference, base_url=self.asr_url, model=self.asr_model, api_key=self.api_key,
+        )
         with _ProviderSession(provider, checkpoint) as session, _TRANSCRIPTION_LIMITER.slot():
             if self.audio_processor.is_video_file(input_path):
                 result = self._transcribe_video(
@@ -590,10 +572,8 @@ class GigaAMTranscriber:
                     **diarization_kwargs,
                 )
 
-        # «segments»: границы фраз задаёт сегментатор (пауза ≥
-        # DIARIZATION_VAD_MIN_SILENCE_SECONDS, по умолчанию 0.5 с; запасной сплиттер
-        # тишины — фиксированные 500 мс). У всех сегментов speaker=None, т.е.
-        # «один спикер», и склейка соседних их стёрла бы.
+        # В режиме segments у всех фраз speaker=None. Склейка по спикеру
+        # уничтожила бы границы пауз, найденные сегментатором.
         if merge_same_speaker and diarization != "segments" and result.segments:
             merger = SegmentMerger(MergeConfig(max_gap=min_segment_gap))
             result.segments = merger.merge_same_speaker_segments(

@@ -67,6 +67,7 @@ _TRANSCRIPT_WINDOW = 20
 _CASCADE_MIN_INTERVAL = 8.0
 _FALLBACK_HINT_INTERVAL = 15.0
 _VALID_SOURCE_TAGS = (1, 2)
+_LEGACY_STOP_TIMEOUT_SECONDS = 20.0
 
 
 class _SessionEndedError(Exception):
@@ -148,6 +149,7 @@ class _LiveHintsSession:
         self._stream: LiveStreamSession | PauseCommitSession | None = None
         self._frames: StreamSession | None = None
         self._legacy_audio = False  # any v1 chunk queued: v2 can never be negotiated afterwards
+        self._legacy_audio_failed = False
         self._ended = asyncio.Event()
         self._hint_task: asyncio.Task | None = None
 
@@ -209,6 +211,8 @@ class _LiveHintsSession:
                 self._recv_queue.get_nowait()
             except asyncio.QueueEmpty:
                 pass
+            else:
+                self._recv_queue.task_done()
             self._note_drop()
             self._recv_queue.put_nowait(item)
 
@@ -219,7 +223,10 @@ class _LiveHintsSession:
         try:
             while True:
                 item = await self._recv_queue.get()
-                await self._process_queue.put(item)
+                try:
+                    await self._process_queue.put(item)
+                finally:
+                    self._recv_queue.task_done()
                 item = None
         except asyncio.CancelledError:
             if item is not None:
@@ -236,7 +243,24 @@ class _LiveHintsSession:
                 elif item[0] == "hint_request":
                     await self._process_hint_request()
             except Exception:
+                if item[0] == "audio":
+                    self._legacy_audio_failed = True
                 logger.exception("live-hints processor item failed")
+            finally:
+                self._process_queue.task_done()
+
+    async def _stop_legacy(self) -> None:
+        async def drain() -> None:
+            # The receive queue includes frames in transit to the processor queue.
+            await self._recv_queue.join()
+            await self._process_queue.join()
+
+        try:
+            await asyncio.wait_for(drain(), timeout=_LEGACY_STOP_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            self._legacy_audio_failed = True
+        incomplete = self._legacy_audio_failed or self._stats.dropped_chunks > 0 or self._invalid_count() > 0
+        await self._channel.close_terminal({"type": "stopped", "incomplete": incomplete})
 
     # ── hint generation ────────────────────────────────────────
 
@@ -368,6 +392,7 @@ class _LiveHintsSession:
             else:
                 text, media_range = await self._adapter.process_timed_chunk_bytes(audio, source)
         except ASRError as e:
+            self._legacy_audio_failed = True
             logger.warning("ASR failed after provider retries: %s", e)
             await self._channel.send(
                 ErrorMessage(code="asr", message="Ошибка распознавания речи").model_dump()
@@ -375,6 +400,7 @@ class _LiveHintsSession:
             self._stats.chunks_processed += 1
             return
         except AudioProcessingError as e:
+            self._legacy_audio_failed = True
             logger.warning("Audio processing error: %s", e)
             await self._channel.send(
                 ErrorMessage(code="asr", message="Ошибка обработки аудио").model_dump()
@@ -732,6 +758,9 @@ class _LiveHintsSession:
                     continue
 
                 (raw,) = rest
+                if self._stream is None and raw.get("type") == "stop":
+                    await self._stop_legacy()
+                    return
                 if self._stream is None and raw.get("type") == "legacy_capture_timing":
                     try:
                         timing = LegacyCaptureTiming(**raw)
@@ -777,6 +806,7 @@ class _LiveHintsSession:
                             q.get_nowait()
                         except asyncio.QueueEmpty:
                             break
+                        q.task_done()
                 try:
                     await self._adapter.close()
                 except Exception:

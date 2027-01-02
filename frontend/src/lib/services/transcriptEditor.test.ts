@@ -8,8 +8,11 @@ import {
 	replaceText,
 	validateDraft,
 	fullTextDiffers,
-	prepareVersionRestore
+	prepareVersionRestore,
+	transcriptPatch,
+	transcriptSaveMode
 } from './transcriptEditor.ts';
+import type { Draft } from './transcriptEditor.ts';
 
 test('marks on boundaries go to the following turn and late marks stay at the end', () => {
 	const turns = [{ start: 0, end: 2, text: 'one' }, { start: 2, end: 5, text: 'two' }];
@@ -69,6 +72,67 @@ test('old full_text that disagrees with old segments is detected, whitespace dif
 	assert.equal(fullTextDiffers('a c', segments), true);
 });
 
+const savedLegacyDraft: Draft = {
+	title: 'Original title',
+	segments: normalizeSegments([{ text: 'Stale turn', timestamp: 100, speaker: 'A' }], 'Corrected text', 6),
+	speaker_names: {},
+	highlights: []
+};
+
+test('renaming a mismatched legacy transcript sends only the title', () => {
+	assert.deepEqual(transcriptPatch({ ...savedLegacyDraft, title: 'New title' }, savedLegacyDraft), {
+		title: 'New title'
+	});
+});
+
+test('changing speaker names and highlights does not send legacy turns', () => {
+	const speaker_names = { A: 'Alice' };
+	const highlights = [{ start: 2, end: null, label: 'Mark' }];
+	assert.deepEqual(transcriptPatch({ ...savedLegacyDraft, speaker_names, highlights }, savedLegacyDraft), {
+		speaker_names, highlights
+	});
+});
+
+test('explicitly keeping legacy turns sends them even when their values have not changed', () => {
+	assert.deepEqual(transcriptPatch({ ...savedLegacyDraft, replaceTranscript: true }, savedLegacyDraft), {
+		segments: [{ text: 'Stale turn', start: 0, end: 6, speaker: 'A' }]
+	});
+});
+
+test('choosing the saved full text sends it as one turn', () => {
+	const segments = [{ text: 'Corrected text', start: 0, end: 6 }];
+	assert.deepEqual(transcriptPatch({ ...savedLegacyDraft, segments, replaceTranscript: true }, savedLegacyDraft), {
+		segments
+	});
+});
+
+test('ordinary edits to a turn send the changed turns without touching metadata', () => {
+	const saved = { ...savedLegacyDraft, segments: [{ text: 'Corrected text', start: 0, end: 6 }] };
+	const segments = [{ ...saved.segments[0], end: 5 }];
+	assert.deepEqual(transcriptPatch({ ...saved, segments }, saved), { segments });
+});
+
+test('an unresolved legacy text choice permits metadata saves but blocks changed turns', () => {
+	const state = { busy: false, pendingRestore: false, mismatch: true, conflict: false };
+	const rename = { title: 'New title' };
+	const edit = { segments: [{ text: 'Edited turn', start: 0, end: 6 }] };
+
+	assert.equal(transcriptSaveMode(rename, state), 'save');
+	assert.equal(transcriptSaveMode(edit, state), null);
+	assert.equal(transcriptSaveMode(edit, { ...state, mismatch: false }), 'save');
+	assert.equal(transcriptSaveMode(edit, { ...state, conflict: true }), null);
+});
+
+test('a revision conflict requires the explicit overwrite path, unless a restore choice is pending', () => {
+	const state = { busy: false, pendingRestore: false, mismatch: true, conflict: true };
+	const rename = { title: 'New title' };
+
+	assert.equal(transcriptSaveMode(rename, state), 'overwrite');
+	assert.equal(transcriptSaveMode(rename, { ...state, pendingRestore: true }), null);
+	assert.equal(transcriptSaveMode(rename, { ...state, busy: true }), null);
+	assert.equal(transcriptSaveMode({}, state), null);
+});
+
 test('a matching version restores its title, turns, speakers and highlights without asking for a text choice', () => {
 	const turns = [{ text: 'one', start: 0, end: 3, speaker: 'A' }, { text: 'two', start: 3, end: 6 }];
 	const speaker_names = { A: 'Alice' };
@@ -80,7 +144,7 @@ test('a matching version restores its title, turns, speakers and highlights with
 		speaker_names,
 		highlights
 	}, { title: 'Draft title', duration: 6 }), {
-		turns: { title: 'Saved title', segments: turns, speaker_names, highlights },
+		turns: { title: 'Saved title', segments: turns, speaker_names, highlights, replaceTranscript: true },
 		fullText: null
 	});
 });
@@ -97,12 +161,13 @@ test('a mismatching version offers its exact full text and its timed turns as se
 		highlights
 	}, { title: 'Draft title', duration: 6 });
 	assert.deepEqual(restored, {
-		turns: { title: 'Saved title', segments: turns, speaker_names, highlights },
+		turns: { title: 'Saved title', segments: turns, speaker_names, highlights, replaceTranscript: true },
 		fullText: {
 			title: 'Saved title',
 			segments: [{ text: 'Legacy-edited\nversion text', start: 0, end: 6 }],
 			speaker_names,
-			highlights
+			highlights,
+			replaceTranscript: true
 		}
 	});
 });
@@ -116,10 +181,20 @@ test('a legacy original without a title leaves the draft title intact', () => {
 			title: 'Draft title',
 			segments: [{ text: 'Original text', start: 0, end: 6 }],
 			speaker_names: {},
-			highlights: []
+			highlights: [],
+			replaceTranscript: true
 		},
 		fullText: null
 	});
+});
+
+test('restoring a version can replace the full text even if its timed turns already match the draft', () => {
+	const { turns } = prepareVersionRestore({
+		full_text: 'Stale turn',
+		segments_json: savedLegacyDraft.segments
+	}, { title: savedLegacyDraft.title, duration: 6 });
+
+	assert.deepEqual(transcriptPatch(turns, savedLegacyDraft), { segments: savedLegacyDraft.segments });
 });
 
 test('replacement treats search as literal text', () => {

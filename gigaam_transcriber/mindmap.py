@@ -1,11 +1,4 @@
-"""
-Генерация mind map из транскрипций.
-
-LLM генерирует иерархический Markdown, который отдаётся клиентам как есть
-и рендерится на стороне фронтенда (Markmap). Серверные HTML-эндпоинты
-/mindmap/{uid} и /mindmap-static удалены — executable HTML больше не
-генерируется бэкендом.
-"""
+"""Генерация иерархического Markdown для отображения в Markmap."""
 
 import html
 import logging
@@ -21,10 +14,6 @@ from gigaam_transcriber.context_utils import (
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# System prompt для генерации mind map
-# ---------------------------------------------------------------------------
 
 MINDMAP_SYSTEM_PROMPT = """\
 Ты — эксперт по структурированию информации. Проанализируй транскрипцию \
@@ -69,10 +58,6 @@ Markdown без повторов и противоречий.
 4. Убери дубликаты, сохрани уникальные детали
 5. Генерируй ТОЛЬКО Markdown без пояснений"""
 
-# ---------------------------------------------------------------------------
-# Валидация и post-processing
-# ---------------------------------------------------------------------------
-
 
 def validate_mindmap_markdown(md_text: str) -> bool:
     """
@@ -88,14 +73,7 @@ def validate_mindmap_markdown(md_text: str) -> bool:
 
 
 def postprocess_mindmap_markdown(md_text: str) -> str:
-    """
-    Post-processing Markdown для mind map.
-
-    - Убирает блоки кода
-    - Убирает таблицы
-    - Гарантирует наличие корневого H1
-    - Исправляет пропуски в иерархии
-    """
+    """Убрать код и таблицы, добавить корневой H1 и восстановить уровни заголовков."""
     lines = md_text.strip().split("\n")
     processed: list[str] = []
     in_code_block = False
@@ -153,10 +131,6 @@ def _markdown_to_tree_html(md_text: str) -> str:
     return "\n".join(html_parts)
 
 
-# ---------------------------------------------------------------------------
-# Санитизация Markdown
-# ---------------------------------------------------------------------------
-
 
 def _sanitize_markdown(md_text: str) -> str:
     """Sanitize Markdown to prevent XSS in embedded HTML."""
@@ -177,10 +151,6 @@ _FALLBACK_ONLY_TEMPLATE = """\
 <div style="white-space:pre-wrap; font-size:0.95em; line-height:1.5;">{tree_html}</div>
 </div>"""
 
-
-# ---------------------------------------------------------------------------
-# Генерация mind map
-# ---------------------------------------------------------------------------
 
 
 def generate_mindmap_markdown(
@@ -339,14 +309,6 @@ def _generate_mindmap_map_reduce(text: str, llm_client: LLMClient, budget: dict,
 
 
 def render_mindmap_fallback(md_text: str) -> str:
-    """
-    Рендерить mind map в fallback HTML (без Markmap.js).
-
-    Args:
-        md_text: Иерархический Markdown
-
-    Returns:
-        HTML-строка для gr.HTML()
-    """
+    """Преобразовать иерархический Markdown в статический HTML без JavaScript."""
     tree_html = _markdown_to_tree_html(md_text)
     return _FALLBACK_ONLY_TEMPLATE.format(tree_html=tree_html)

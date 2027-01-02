@@ -122,7 +122,7 @@ class UnicodePathType(click.Path):
     default=lambda: os.getenv("LITELLM_API_KEY", os.getenv("LLM_API_KEY", "")),
     help="API ключ ASR-шлюза (по умолчанию из LITELLM_API_KEY/LLM_API_KEY)",
 )
-@click.option("--asr-url", default=lambda: os.getenv("LITELLM_URL", "https://litellm.komolov.synology.me"), help="Базовый URL ASR API (LiteLLM)")
+@click.option("--asr-url", envvar="LITELLM_URL", help="Базовый URL ASR API (LiteLLM)")
 @click.option(
     "--chunk-threshold",
     type=float,
@@ -384,7 +384,7 @@ def format_duration(seconds: float) -> str:
     default=lambda: os.getenv("LITELLM_API_KEY", os.getenv("LLM_API_KEY", "")),
     help="API ключ ASR-шлюза (по умолчанию из LITELLM_API_KEY/LLM_API_KEY)",
 )
-@click.option("--asr-url", default=lambda: os.getenv("LITELLM_URL", "https://litellm.komolov.synology.me"), help="Базовый URL ASR API (LiteLLM)")
+@click.option("--asr-url", envvar="LITELLM_URL", help="Базовый URL ASR API (LiteLLM)")
 @click.option("-v", "--verbose", is_flag=True)
 def batch(input_files, output_dir, diarize, output_format, api_key, asr_url, verbose):
     """

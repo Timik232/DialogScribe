@@ -16,16 +16,27 @@ stack directly without that canary.
 
 ## Ingress architecture
 
-The application container is not published to the host. The `ingress-guard`
-nginx container publishes `192.168.1.48:7860` and proxies to the app over the
-Compose network. Its allow list accepts the Synology reverse proxy
-(`192.168.1.47`), local operations (`127.0.0.1` and `192.168.1.48`), and
-Docker bridge health checks (`172.16.0.0/12`). External access is through
-`https://dialogscribe.komolov.synology.me`; direct LAN access is intentionally
-rejected with HTTP 403.
+The application is reachable only over the Compose network. Set
+`INGRESS_BIND_ADDRESS` and `INGRESS_PORT` for the published nginx listener.
+The default binds to loopback. `FRONTEND_URL` is the external origin,
+not the address nginx sees as the client.
 
-To allow another source, add it to `deploy/ingress-guard.conf` and apply the
-guard configuration with `docker compose up -d ingress-guard`.
+The nginx entrypoint renders `deploy/ingress-guard.conf` at startup. Set
+`INGRESS_PROXY`, `INGRESS_OPERATOR`, `INGRESS_BRIDGE` and `INGRESS_NETWORK`
+to the allowed source addresses or CIDRs (one per variable). Unset entries
+allow loopback only. Restrict each entry to the actual peer seen by nginx,
+including the host gateway if using Docker port forwarding. Other clients
+receive 403. Recreate `ingress-guard` after changing the environment.
+
+Set `DIALOGSCRIBE_REPOSITORY` to the registry and image name without the
+digest. For builds, `PIP_INDEX_URL` defaults to PyPI; use `PIP_TRUSTED_HOST`
+only for an explicitly trusted mirror. If the Jenkins agent uses a different
+mount path than the Docker host, set `DIALOGSCRIBE_HOST_WORKSPACE` to its
+host-side job directory. The built-in agent can also read these three
+non-secret settings from `$JENKINS_HOME/pipelines/dialogscribe-ci/build.env`
+as plain `NAME=value` lines. Environment variables take precedence. The job
+verifies a workspace marker before cleanup. Keep the inline pipeline in
+sync with `Jenkinsfile`.
 
 ## Rollback
 

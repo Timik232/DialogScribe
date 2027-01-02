@@ -1,24 +1,5 @@
-"""Validated runtime settings and fail-closed secret checks.
-
-Security-critical environment variables (``ENVIRONMENT``, ``JWT_SECRET``,
-``API_KEY``, ``V1_API_ENABLED``, ``DATABASE_URL``) are read here and nowhere
-else.
-
-Import-time validation:
-
-* ``ENVIRONMENT=production`` (explicitly declared — docker-compose.yaml sets
-  it) aborts the import with ``RuntimeError`` when ``JWT_SECRET`` is
-  missing/short, when ``V1_API_ENABLED`` is enabled without a strong,
-  distinct ``API_KEY``, or when ``DATABASE_URL`` is unset/empty (a throwaway
-  development SQLite file must never silently back a production process).
-  A failed import means application startup exits non-zero instead of
-  serving with weak credentials.
-* ``ENVIRONMENT=development`` or an unset ``ENVIRONMENT`` runs the same
-  checks but only logs warnings, so local/test bootstrap with short
-  throwaway secrets (CI uses ``JWT_SECRET=ci-test-only``) stays usable.
-
-Secret values never appear in exception messages or log records — only the
-name of the offending variable and the reason.
+"""Validate settings at import. Explicit production mode requires a strong JWT
+secret, a database URL and, for v1, a separate API key. Never log secret values.
 """
 
 from __future__ import annotations

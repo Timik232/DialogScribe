@@ -1,13 +1,4 @@
-/**
- * Main-thread loader for the PCM stream AudioWorklet (`pcm_stream_v2` only).
- *
- * One AudioContext hosts one AudioWorkletNode per capture source. Each node
- * posts framed Int16 packets; `drain()` asks every node for its trailing
- * partial packet and resolves once all of them acknowledged, so the caller can
- * send a pause/stop control frame after the last audio frame. Nothing is ever
- * routed audible: node -> zero-gain -> destination only keeps the worklet
- * pulling, and the processor writes silence to its outputs.
- */
+/** One muted worklet per source. Await all drain acknowledgements before sending pause or stop. */
 /// <reference types="vite/client" />
 import workletUrl from './pcmWorkletProcessor?worker&url';
 import { MAX_PACKET_SAMPLES, SOURCE_TAGS, type LiveSourceName } from '../services/live-stream-protocol.ts';
@@ -162,11 +153,7 @@ export class PcmStreamCapture {
 		}
 	}
 
-	/**
-	 * Flush every node and resolve when each has acknowledged. Rejects with
-	 * LiveDrainError on timeout: the caller must treat the result as incomplete
-	 * instead of sending a control frame as if the tail were complete.
-	 */
+	/** A drain timeout means the recording is incomplete; do not acknowledge the tail. */
 	drain(): Promise<void> {
 		return this.flushNodes([...this.nodes.keys()]);
 	}

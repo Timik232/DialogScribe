@@ -1,10 +1,4 @@
-/**
- * Browser notifications + tab-title badge for finished background jobs.
- *
- * Notification permission must be requested from a user gesture (file upload
- * click), hence ensureNotificationPermission() is called on job start, not
- * at module load. The tab-title badge covers the denied/unsupported case.
- */
+/** Request permission during a user gesture, not at page load. Use the tab title if notifications are unavailable. */
 
 const TITLE_SUFFIX = '✅';
 

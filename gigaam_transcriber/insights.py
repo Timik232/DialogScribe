@@ -1,9 +1,4 @@
-"""
-Извлечение инсайтов из транскрипций: action items, decisions, suggested steps.
-
-LLM-модуль для автоматического извлечения задач, решений и рекомендуемых
-следующих шагов из текста транскрипции.
-"""
+"""Извлечение задач, решений и дальнейших шагов из расшифровки."""
 
 import json
 import logging
@@ -12,18 +7,12 @@ from typing import Optional
 
 from gigaam_transcriber.summarizer import LLMClient
 from gigaam_transcriber.context_utils import (
-    estimate_tokens,
     estimate_tokens_accurate,
     get_context_budget,
-    get_model_context_limit,
     split_into_chunks,
 )
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# System prompts
-# ---------------------------------------------------------------------------
 
 ACTION_ITEMS_SYSTEM_PROMPT = """\
 You are a professional meeting analyst. Analyze the transcription and extract \
@@ -124,10 +113,6 @@ Return ONLY valid JSON (no markdown, no code fences) with this exact structure:
 }"""
 
 
-# ---------------------------------------------------------------------------
-# JSON parsing with fallback
-# ---------------------------------------------------------------------------
-
 def _parse_json_response(raw: str) -> dict:
     """Parse JSON from LLM response with fallback strategies."""
     # Strategy 1: direct json.loads
@@ -155,10 +140,6 @@ def _parse_json_response(raw: str) -> dict:
     # Fallback: return raw text with flag
     return {"raw": raw.strip(), "parse_error": True}
 
-
-# ---------------------------------------------------------------------------
-# Core extraction functions
-# ---------------------------------------------------------------------------
 
 def extract_action_items(text: str, llm_client: LLMClient, model: Optional[str] = None) -> dict:
     """Extract action items and decisions from transcription text.
@@ -439,10 +420,6 @@ def _validate_suggested_steps(raw: str) -> dict:
 
     return {"suggested_steps": validated}
 
-
-# ---------------------------------------------------------------------------
-# Export helpers
-# ---------------------------------------------------------------------------
 
 def export_insights_txt(action_items: list, decisions: list, suggested_steps: list) -> str:
     """Format insights as plain text for export."""

@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from .asr_provider import ASRProviderBase
-from .data_models import TranscriptionResult, TranscriptionSegment
+from .asr_provider import ASRProviderBase, gateway_url
+from .data_models import TranscriptionSegment
 from .exceptions import ASRError
 
 if TYPE_CHECKING:
@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_URL = "https://litellm.komolov.synology.me"
 _DEFAULT_MODEL = "gigaamv3-generation"
 _MAX_RETRIES = 3
 _TIMEOUT_SEC = 300.0
@@ -39,10 +38,15 @@ class LiteLLMASRClient(ASRProviderBase):
     owned client exactly once and makes the provider refuse further work.
     """
 
-    def __init__(self, max_retries: int | None = None) -> None:
-        self._base_url = os.getenv("LITELLM_URL", _DEFAULT_URL).rstrip("/")
-        self._model = os.getenv("LITELLM_MODEL", _DEFAULT_MODEL)
-        self._api_key = os.getenv("LITELLM_API_KEY", os.getenv("LLM_API_KEY", ""))
+    def __init__(
+        self, max_retries: int | None = None, *, base_url: str | None = None,
+        model: str | None = None, api_key: str | None = None,
+    ) -> None:
+        self._base_url = gateway_url(base_url)
+        self._model = model or os.getenv("LITELLM_MODEL", _DEFAULT_MODEL)
+        self._api_key = api_key if api_key is not None else (
+            os.getenv("LITELLM_API_KEY") or os.getenv("LLM_API_KEY", "")
+        )
         self._client = httpx.AsyncClient(timeout=_TIMEOUT_SEC)
         self._client_loop_id: int | None = None
         self._loop_clients: dict[int, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
@@ -118,6 +122,13 @@ class LiteLLMASRClient(ASRProviderBase):
         checkpoint: JobCheckpoint | None = None,
     ) -> str:
         self._ensure_open()
+        try:
+            endpoint = httpx.URL(self._base_url)
+        except httpx.InvalidURL:
+            raise ASRError("Некорректный LITELLM_URL") from None
+        if (endpoint.scheme not in ("http", "https") or not endpoint.host
+                or endpoint.userinfo or endpoint.query or endpoint.fragment):
+            raise ASRError("Задайте LITELLM_URL: базовый HTTP(S)-адрес шлюза ASR")
         client = self._current_client()
         headers: dict[str, str] = {}
         if self._api_key:

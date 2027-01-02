@@ -1,27 +1,8 @@
-"""Shared bounded upload ingestion for REST endpoints.
+"""Bound raw HTTP bodies and decoded uploads separately; Content-Length is only a hint.
 
-Single source of truth for the authenticated upload pipeline used by
-``POST /api/transcribe``, ``POST /api/transcribe/microphone`` and
-``POST /v1/audio/transcriptions``:
-
-* filename/extension validation (allowlisted extensions, bounded length),
-* streaming the decoded body into a mode-0600 temporary file while
-  counting bytes — the transfer aborts as soon as the decoded size
-  exceeds ``MAX_UPLOAD_SIZE_MB`` (checked before every chunk write, so
-  at most ``limit`` bytes ever reach disk),
-* guaranteed tempfile cleanup on success, error and cancellation,
-* a raw (pre-multipart) request-body limiter middleware that counts the
-  encoded byte stream — client ``Content-Length`` is only used as a
-  cheap early reject, never trusted for enforcement,
-* a startup sweep that removes only application-owned stale tempfiles
-  (the ``ds_up_`` prefix created here and the ``ds_ws_`` prefix created
-  by ``gigaam_transcriber.ws_protocol``), age-gated to avoid racing
-  live requests.
-
-The limit is read from ``MAX_UPLOAD_SIZE_MB`` at request time so tests
-and deployments can tune it without module reloads. The default (2048)
-is the single aligned value shared with docker-compose*.yaml, the
-frontend uploader and the README.
+Check the decoded size before each write. Temporary files are private and removed
+on exit, including cancellation. The startup sweep only touches stale ds_up_ and
+ds_ws_ files to avoid racing live requests.
 """
 
 from __future__ import annotations

@@ -1,22 +1,8 @@
-"""Web-side client of the private native-ASR sidecar (``services/live-asr``).
+"""Private ASR client: one WebSocket per source and recording epoch.
 
-Contract (one socket per source per epoch):
-
-- ``GET /healthz`` -> ``200 {"ready": true}`` once the model is warm.
-- ``WS /internal/v1/stream``: the server sends ``{"type": "ready", "stream_id": N}``
-  or ``{"type": "refused", "reason": "capacity"}`` + close 4429.
-- Client sends binary PCM16LE mono 16 kHz (even length, 2..3200 bytes).
-- Server sends ``{"type": "delta", "words": [{"n", "text", "start", "end"}]}`` with a
-  per-connection monotonic ``n`` and seconds since the socket opened.
-- Client text ``{"type": "flush"}`` -> remaining deltas -> ``{"type": "done",
-  "samples": int, "words": int}`` -> close 1000.
-- Client text ``{"type": "ping"}`` (additive keepalive) resets the sidecar's idle
-  deadline; nothing is answered and no audio is fed.
-- ``{"type": "error", "code": ...}`` + close 4413 is a terminal failure.
-
-Env: ``LIVE_ASR_MODE`` (``window`` default | ``stream``), ``LIVE_ASR_ENDPOINT``
-(default ``ws://live-asr:8080``), ``LIVE_ASR_CANARY_USER_ID`` (empty -> everybody).
-No secrets; audio and tokens stay in memory and are never logged.
+Send mono PCM16LE at 16 kHz, collect numbered word deltas, then flush and
+wait for done. Ping keeps an idle source alive without injecting audio.
+See services/live-asr/README.md for the wire contract.
 """
 
 from __future__ import annotations

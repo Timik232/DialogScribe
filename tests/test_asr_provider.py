@@ -4,12 +4,49 @@
 
 import asyncio
 import logging
+from unittest.mock import AsyncMock
 
+import httpx
 import numpy as np
+import pytest
 import soundfile as sf
 
 from gigaam_transcriber.asr_provider import get_asr_provider
+from gigaam_transcriber.exceptions import ASRError
 from gigaam_transcriber.litellm_client import LiteLLMASRClient
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "", "   ", "file:///tmp/audio", "https://"])
+async def test_invalid_gateway_never_sends_audio_or_key(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("LITELLM_URL", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_URL", value)
+    post = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("POST", "https://example.org"), json={"text": "x"}))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    client = LiteLLMASRClient()
+    try:
+        with pytest.raises(ASRError, match="LITELLM_URL"):
+            await client.transcribe_raw(b"test", "speech.wav")
+        post.assert_not_awaited()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_provider_uses_configured_gateway_for_http(monkeypatch):
+    monkeypatch.setenv("LITELLM_URL", "https://asr.example.org/team/")
+    monkeypatch.setenv("LITELLM_MODEL", "test-speech")
+    post = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("POST", "https://example.org"), json={"text": "ok"}))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    client = LiteLLMASRClient()
+    try:
+        assert await client.transcribe_raw(b"sample", "a.wav") == "ok"
+        assert post.await_args.args[0] == "https://asr.example.org/team/v1/audio/transcriptions"
+        assert post.await_args.kwargs["data"]["model"] == "test-speech"
+    finally:
+        await client.close()
 
 
 def _make_litellm_client(text: str = "текст") -> LiteLLMASRClient:

@@ -8,7 +8,7 @@
 	const MAX_SIZE_MB = 2048;
 
 	interface Props {
-		onfile: (file: File) => void;
+		onfile: (file: File | null) => void;
 	}
 
 	let { onfile }: Props = $props();
@@ -85,7 +85,7 @@
 		const url = URL.createObjectURL(file);
 		const audio = new Audio();
 		audio.addEventListener('loadedmetadata', () => {
-			fileDuration = audio.duration;
+			if (selectedFile === file) fileDuration = audio.duration;
 			URL.revokeObjectURL(url);
 		});
 		audio.addEventListener('error', () => {
@@ -94,13 +94,12 @@
 		audio.src = url;
 	}
 
-	function handleFile(file: File): void {
+	export function handleFile(file: File): void {
 		validationError = '';
 		const err = validate(file);
 		if (err) {
+			clearFile();
 			validationError = err;
-			selectedFile = null;
-			fileDuration = null;
 			return;
 		}
 		selectedFile = file;
@@ -260,6 +259,7 @@
 		fileDuration = null;
 		validationError = '';
 		if (fileInput) fileInput.value = '';
+		onfile(null);
 	}
 </script>
 

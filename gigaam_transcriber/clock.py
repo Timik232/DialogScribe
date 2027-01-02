@@ -1,9 +1,4 @@
-"""Wall-clock for text that the server itself renders for users (titles, captions).
-
-Storage and the API stay in naive UTC and the browser converts to its own zone. Text the
-server renders has no such second step: a bare ``datetime.utcnow()`` in a title is three
-hours off for MSK and shows the previous day after midnight. Use ``local_timestamp()``.
-"""
+"""Use local time for server-rendered titles. Stored and API timestamps remain UTC."""
 
 from __future__ import annotations
 

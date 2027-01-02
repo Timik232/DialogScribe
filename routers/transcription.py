@@ -45,14 +45,8 @@ def _finalize(
     origin: str,
     filename: str | None = None,
 ) -> None:
-    """Schedule server-side persistence of a finished transcription.
-
-    The saved-transcriptions row makes the result durable even when the HTTP
-    response is lost (mobile client locked screen, app killed, network
-    drop): the user reopens the app and finds it in the history. Runs on a
-    fresh DB session so it never races the request teardown; failures are
-    logged and swallowed — an already-computed result must still reach a
-    live client.
+    """Save in a separate session that outlives the request. Log persistence errors
+    without withholding the computed transcript from the client.
     """
     try:
         asyncio.ensure_future(

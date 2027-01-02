@@ -1,16 +1,5 @@
-"""In-memory background jobs for summary generation.
-
-Why (docs/design/summary-long-request-timeout.md): the summary of a long
-transcript is a chain of dozens of sequential LLM calls — 18–23 min for a 6 h
-recording. Inside one HTTP request the reverse proxy cuts it after 600 s and
-the finished result is thrown away. Here the request only registers a job and
-returns at once; the chain runs in a detached asyncio task and the client
-polls for status and result.
-
-Deliberately NOT persisted (owner's decision 2026-11-29): the store is process
-memory. A job survives the client going away, the proxy timeout and page
-reloads, but not a container restart; the result is never written to
-saved_transcriptions — the client picks it up by polling.
+"""Summary jobs outlive HTTP requests and proxy timeouts, but not a process restart.
+Results stay in memory for polling and are not written to saved_transcriptions.
 """
 
 from __future__ import annotations
@@ -149,7 +138,8 @@ def _sweep(now: datetime | None = None) -> None:
     for jobs in per_user.values():
         for job in jobs[: max(0, len(jobs) - cap)]:
             _jobs.pop(job.id, None)
-    for job in finished[: max(0, len(finished) - _max_finished_total())]:
+    remaining = [job for job in finished if job.id in _jobs]
+    for job in remaining[: max(0, len(remaining) - _max_finished_total())]:
         _jobs.pop(job.id, None)
 
 

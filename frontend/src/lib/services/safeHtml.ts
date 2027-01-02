@@ -1,13 +1,6 @@
 /**
- * Centralized safe HTML rendering for untrusted (LLM/user-derived) content.
- *
- * Every raw-HTML sink in the app MUST go through these helpers. They render
- * Markdown with `marked` and sanitize the result with `DOMPurify` using a
- * minimal allowlist: script/style/iframe/event-handlers/javascript:-URLs are
- * stripped entirely, links are restricted to http/https/mailto and forced to
- * open in a new tab with `rel="noopener noreferrer"`.
- *
- * The app is a pure SPA (`ssr = false`), so DOMPurify always has a DOM.
+ * User and model output are untrusted. Sanitize after rendering Markdown,
+ * including inline Markmap labels. DOMPurify requires a browser DOM.
  */
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';

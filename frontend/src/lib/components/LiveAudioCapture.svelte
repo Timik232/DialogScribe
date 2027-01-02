@@ -7,6 +7,7 @@
 		mode = 'legacy',
 		maxPacketSamples = 1600,
 		paused = false,
+		stopping = false,
 		elapsedSeconds = 0,
 		onstart,
 		onstop,
@@ -19,6 +20,7 @@
 		mode?: 'legacy' | 'stream';
 		maxPacketSamples?: number;
 		paused?: boolean;
+		stopping?: boolean;
 		elapsedSeconds?: number;
 		onstart?: () => void | Promise<void>;
 		onstop?: (complete: boolean) => void;
@@ -37,10 +39,9 @@
 
 	let micStream: MediaStream | null = null;
 	let tabStream: MediaStream | null = null;
-	let micRecorder: MediaRecorder | null = null;
-	let tabRecorder: MediaRecorder | null = null;
-	let micSendTimer: ReturnType<typeof setInterval> | null = null;
-	let tabSendTimer: ReturnType<typeof setInterval> | null = null;
+	let micRecorder: (() => Promise<boolean>) | null = null;
+	let tabRecorder: (() => Promise<boolean>) | null = null;
+	let legacyDrain: Promise<boolean> | null = null;
 	let disposed = false;
 	let selectedMicId = $state("");
 
@@ -122,7 +123,7 @@
 	function createRecorder(
 		stream: MediaStream,
 		source: 'mic' | 'tab'
-	): { recorder: MediaRecorder; sendTimer: ReturnType<typeof setInterval> } {
+	): () => Promise<boolean> {
 		let mimeType = 'audio/webm;codecs=opus';
 		if (!MediaRecorder.isTypeSupported(mimeType)) {
 			mimeType = 'audio/webm';
@@ -131,7 +132,6 @@
 		const recorder = new MediaRecorder(stream, { mimeType });
 
 		let headerOnly: Blob | null = null;
-		let pendingBlobs: Blob[] = [];
 		// Последний кластер держим в резерве: следующий чанк включает его
 		// ПЕРЕД новыми кластерами — перекрытие ~1.5-3с, чтобы слова на стыке
 		// чанков не резались. Сервер вычитает дубль (_dedup_overlap).
@@ -151,66 +151,64 @@
 		}
 
 		const origin = legacyOrigin?.();
-		function sendBlob(blob: Blob): void {
-			if (blob.size < 100) return;
-			blob.arrayBuffer().then((buffer) => {
-				if (!disposed) onchunk?.(buffer, source, origin);
-			}).catch((err) => console.error('Live WebM chunk failed:', err));
-		}
-
-		function sendAccumulated(): void {
-			if (pendingBlobs.length === 0 || !headerOnly) return;
-			// Перекрытие: [header][последний кластер прошлого чанка][новые кластеры]
-			const parts: Blob[] = [headerOnly];
-			if (lastCluster) parts.push(lastCluster);
-			parts.push(...pendingBlobs);
-			lastCluster = pendingBlobs[pendingBlobs.length - 1];
-			pendingBlobs = [];
-			sendBlob(new Blob(parts, { type: mimeType }));
-		}
+		let writes = Promise.resolve();
+		let complete = true;
+		let expired = false;
+		const stopped = new Promise<boolean>((resolve) => {
+			// MediaRecorder fires the final dataavailable before stop, but its Blob read is async.
+			recorder.onstop = () => { void writes.then(() => resolve(complete)); };
+		});
+		recorder.onerror = () => { complete = false; };
 
 		recorder.ondataavailable = (e: BlobEvent) => {
 			if (e.data.size <= 0) return;
-			if (!headerOnly) {
-				// Первый блоб = заголовок + первые ~3с аудио. Отправляем его целиком
-				// (транскрибируются один раз), а в headerOnly оставляем только
-				// заголовок без первого кластера — иначе первые ~3с приклеивались
-				// бы к каждому чанку и транскрибировались заново (дубли фраз).
-				e.data.arrayBuffer().then((buffer) => {
+			writes = writes.then(async () => {
+				if (disposed || expired) return;
+				let buffer: ArrayBuffer;
+				if (!headerOnly) {
+					// Повторно используем только заголовок WebM, иначе каждый фрагмент
+					// начинался бы с первых секунд записи.
+					buffer = await e.data.arrayBuffer();
 					headerOnly = splitHeader(buffer);
-				});
-				sendBlob(e.data);
-				return;
-			}
-			pendingBlobs.push(e.data);
-			sendAccumulated();
+				} else {
+					const parts = lastCluster ? [headerOnly, lastCluster, e.data] : [headerOnly, e.data];
+					lastCluster = e.data;
+					buffer = await new Blob(parts, { type: mimeType }).arrayBuffer();
+				}
+				if (buffer.byteLength < 100) return;
+				if (!disposed && !expired) onchunk?.(buffer, source, origin);
+			}).catch((err) => {
+				complete = false;
+				console.error('Live WebM chunk failed:', err);
+			});
 		};
 
-		recorder.onstop = () => {
-			sendAccumulated();
-			headerOnly = null;
-			lastCluster = null;
-			pendingBlobs = [];
-		};
-
-		// Страховочный сброс (обычно pending уже пуст — отправка идёт сразу
-		// в ondataavailable, latency = 3с timeslice + ASR).
-		const sendTimer = setInterval(sendAccumulated, 3_000);
 		recorder.start(3000);
-		return { recorder, sendTimer };
+		return async () => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				if (recorder.state !== 'inactive') recorder.stop();
+				return await Promise.race([
+					stopped,
+					new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 5000); })
+				]);
+			} catch (err) {
+				console.error('Live MediaRecorder stop failed:', err);
+				return false;
+			} finally {
+				clearTimeout(timer);
+				expired = true;
+			}
+		};
 	}
 
 	export function resumeLegacyCapture(): void {
 		// Fresh WebM timestamps on resume; no chunk straddles a pause.
 		if (micStream && !micRecorder) {
-			const mic = createRecorder(micStream, 'mic');
-			micRecorder = mic.recorder;
-			micSendTimer = mic.sendTimer;
+			micRecorder = createRecorder(micStream, 'mic');
 		}
 		if (tabStream && !tabRecorder) {
-			const tab = createRecorder(tabStream, 'tab');
-			tabRecorder = tab.recorder;
-			tabSendTimer = tab.sendTimer;
+			tabRecorder = createRecorder(tabStream, 'tab');
 		}
 	}
 
@@ -229,7 +227,7 @@
 					? { deviceId: { exact: selectedMicId } }
 					: true;
 				micStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints });
-				if (disposed) { cleanupStreams(); return; }
+				if (disposed || stopping) { cleanupStreams(); return; }
 			}
 
 			if (tabAudioEnabled) {
@@ -245,7 +243,7 @@
 				}
 				tabStream = new MediaStream(audioTracks);
 				rawStream.getVideoTracks().forEach(t => t.stop());
-				if (disposed) { cleanupStreams(); return; }
+				if (disposed || stopping) { cleanupStreams(); return; }
 			}
 
 			if (!micEnabled && !tabAudioEnabled) {
@@ -377,44 +375,49 @@
 		onstop?.(result);
 	}
 
-	export function pauseLegacyCapture(): void {
-		if (micSendTimer) { clearInterval(micSendTimer); micSendTimer = null; }
-		if (tabSendTimer) { clearInterval(tabSendTimer); tabSendTimer = null; }
-		if (micRecorder && micRecorder.state !== 'inactive') {
-			micRecorder.stop();
-		}
-		if (tabRecorder && tabRecorder.state !== 'inactive') {
-			tabRecorder.stop();
-		}
+	export function pauseLegacyCapture(): Promise<boolean> {
+		if (legacyDrain) return legacyDrain;
+		const stops = [micRecorder?.(), tabRecorder?.()];
 		micRecorder = null;
 		tabRecorder = null;
+		legacyDrain = Promise.all(stops).then((results) => {
+			if (results.includes(false)) tailIncomplete = true;
+			return !tailIncomplete;
+		}).finally(() => { legacyDrain = null; });
+		return legacyDrain;
 	}
 
 	function cleanupStreams(): void {
-		pauseLegacyCapture();
+		void pauseLegacyCapture();
 		micStream?.getTracks().forEach((t) => t.stop());
 		tabStream?.getTracks().forEach((t) => t.stop());
 		micStream = null;
 		tabStream = null;
 	}
 
-	function stopRecording(): void {
+	export async function stopLegacyCapture(): Promise<boolean> {
+		draining = true;
+		const complete = await pauseLegacyCapture();
+		cleanupStreams();
+		recording = false;
+		status = 'idle';
+		draining = false;
+		onrecordingchange?.(false);
+		return complete;
+	}
+
+	async function stopRecording(): Promise<void> {
 		if (mode === 'stream') {
 			void stopStreamRecording();
 			return;
 		}
-		cleanupStreams();
-
-		recording = false;
-		status = 'idle';
-		onrecordingchange?.(false);
-		onstop?.(true);
+		onstop?.(await stopLegacyCapture());
 	}
 </script>
 
 <div class="live-audio-capture">
 	{#if !recording}
-		<button class="btn-start" onclick={startRecording} type="button">
+		<button class="btn-start" onclick={startRecording} type="button" disabled={stopping}>
 			<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 				<path d="M12 1a4 4 0 0 0-4 4v7a4 4 0 0 0 8 0V5a4 4 0 0 0-4-4z" />
 				<path d="M19 10v2a7 7 0 0 1-14 0v-2" />
@@ -427,7 +430,7 @@
 		<div class="recording-indicator" class:paused>
 			<span class="pulse-dot"></span>
 			<span class="timer">{formatDuration(elapsedSeconds)}</span>
-			<button class="btn-stop" onclick={stopRecording} type="button" disabled={draining}>
+			<button class="btn-stop" onclick={stopRecording} type="button" disabled={draining || stopping}>
 				<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
 					<rect x="6" y="6" width="12" height="12" rx="1" />
 				</svg>

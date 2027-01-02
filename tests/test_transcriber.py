@@ -22,12 +22,13 @@ from gigaam_transcriber import (
 class TestGigaAMTranscriberInit:
     """Тесты инициализации GigaAMTranscriber."""
 
-    def test_default_init(self):
+    def test_default_init(self, monkeypatch):
         """Тест инициализации с параметрами по умолчанию."""
+        monkeypatch.delenv("LITELLM_URL", raising=False)
         transcriber = GigaAMTranscriber()
 
         assert transcriber.asr_model == "gigaamv3-generation"
-        assert transcriber.asr_url == "https://litellm.komolov.synology.me"
+        assert transcriber.asr_url == ""
 
     def test_custom_asr_model(self):
         """Тест с кастомной моделью ASR."""
@@ -140,8 +141,9 @@ class TestGigaAMTranscriberLazyLoading:
 class TestGigaAMTranscriberGetModelInfo:
     """Тесты метода get_model_info."""
 
-    def test_get_model_info(self):
+    def test_get_model_info(self, monkeypatch):
         """Тест получения информации о конфигурации ASR."""
+        monkeypatch.setenv("LITELLM_URL", "https://asr.example.org/team/")
         transcriber = GigaAMTranscriber(api_key="test-key")
         info = transcriber.get_model_info()
 
@@ -149,7 +151,7 @@ class TestGigaAMTranscriberGetModelInfo:
         assert "asr_url" in info
         assert "provider" in info
         assert info["model_name"] == "gigaamv3-generation"
-        assert info["asr_url"] == "https://litellm.komolov.synology.me"
+        assert info["asr_url"] == "https://asr.example.org/team"
         assert info["provider"] == "per-request (via factory)"
         assert info["api_key_set"] is True
 
@@ -518,6 +520,8 @@ class TestGigaAMTranscriberASRError:
 
             result = transcriber.transcribe(audio_file, diarization="none")
 
-            mock_factory.assert_called_once()
+            mock_factory.assert_called_once_with(
+                None, base_url="https://custom.api", model="custom-model-y", api_key="my-key"
+            )
             mock_provider.transcribe.assert_called_once()
             mock_provider.close.assert_called_once()

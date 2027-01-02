@@ -16,7 +16,9 @@
 		countMatches,
 		validateDraft,
 		fullTextDiffers,
-		prepareVersionRestore
+		prepareVersionRestore,
+		transcriptPatch,
+		transcriptSaveMode
 	} from '$lib/services/transcriptEditor';
 	import type { Draft, EditorSegment, Highlight, LegacySegment, VersionContent } from '$lib/services/transcriptEditor';
 
@@ -63,7 +65,7 @@
 	}
 
 	let draft = $state.raw<Draft>(untrack(() => fromDetail(detail)));
-	let saved = $state(untrack(() => JSON.stringify(draft)));
+	let saved = $state.raw<Draft>(untrack(() => draft));
 	let revision = $state(untrack(() => detail.revision));
 	let undoStack = $state.raw<Draft[]>([]);
 	let redoStack = $state.raw<Draft[]>([]);
@@ -71,7 +73,6 @@
 	let error = $state('');
 	let errors = $state<string[]>([]);
 	let conflict = $state(false);
-	let mismatch = $state(untrack(() => fullTextDiffers(detail.full_text, draft.segments)));
 	let query = $state('');
 	let replacement = $state('');
 	let newSpeaker = $state('');
@@ -84,7 +85,10 @@
 	let notice = $state('');
 	let cursorPositions: Record<number, number> = {};
 
-	let dirty = $derived(JSON.stringify(draft) !== saved);
+	let mismatch = $derived(!draft.replaceTranscript && fullTextDiffers(detail.full_text, saved.segments));
+	let patch = $derived(transcriptPatch(draft, saved));
+	let dirty = $derived(Object.keys(patch).length > 0);
+	let saveMode = $derived(transcriptSaveMode(patch, { busy, pendingRestore: !!pendingRestore, mismatch, conflict }));
 	let speakers = $derived([...new Set([...Object.keys(draft.speaker_names), ...draft.segments.flatMap((s) => (s.speaker ? [s.speaker] : []))])]);
 	let plainText = $derived(draft.segments.map((segment) => segment.text).join('\n'));
 	let matches = $derived(countMatches(draft.segments, query));
@@ -199,50 +203,42 @@
 		document.getElementById(`editor-turn-text-${index}`)?.focus();
 	}
 	function useFullText(): void {
-		if (busy) return;
-		change({ ...draft, segments: [{ text: detail.full_text, start: 0, end: detail.duration }] });
-		mismatch = false;
+		change({ ...draft, segments: [{ text: detail.full_text, start: 0, end: detail.duration }], replaceTranscript: true });
 	}
 
-	function payload(currentRevision: number) {
-		return {
-			title: draft.title,
-			segments: draft.segments,
-			speaker_names: draft.speaker_names,
-			highlights: draft.highlights,
-			revision: currentRevision
-		};
-	}
-	async function save(): Promise<void> {
-		if (busy || pendingRestore) return;
-		errors = validateDraft(draft.segments, detail.duration);
+	async function save(mode: 'save' | 'overwrite'): Promise<void> {
+		if (mode !== saveMode) return;
+		const changes = patch;
+		errors = changes.segments ? validateDraft(changes.segments, detail.duration) : [];
 		if (errors.length) return;
 		busy = true;
 		error = '';
-		conflict = false;
+		const url = `/api/saved-transcriptions/${detail.id}`;
 		try {
-			const result = await fetchApi<EditorDetail>('PUT', `/api/saved-transcriptions/${detail.id}`, {
+			const currentRevision = mode === 'overwrite' ? (await fetchApi<EditorDetail>('GET', url)).revision : revision;
+			const result = await fetchApi<EditorDetail>('PUT', url, {
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload(revision))
+				body: JSON.stringify({ ...changes, revision: currentRevision })
 			});
 			adopt(result);
 			onsaved(result);
 		} catch (e) {
-			if (e instanceof ApiError && e.status === 409) conflict = true;
-			else error = messageOf(e, 'Не удалось сохранить расшифровку');
+			if (e instanceof ApiError && e.status === 409) {
+				conflict = true;
+				if (mode === 'overwrite') error = 'Расшифровка снова изменилась. Загрузите сохранённую версию и перенесите правки.';
+			} else error = messageOf(e, mode === 'overwrite' ? 'Не удалось перезаписать расшифровку' : 'Не удалось сохранить расшифровку');
 		} finally {
 			busy = false;
 		}
 	}
 	function adopt(result: EditorDetail): void {
 		draft = fromDetail(result);
-		saved = JSON.stringify(draft);
+		saved = draft;
 		revision = result.revision;
 		undoStack = [];
 		redoStack = [];
 		errors = [];
 		conflict = false;
-		mismatch = fullTextDiffers(result.full_text, draft.segments);
 		pendingRestore = null;
 	}
 	async function reloadSaved(): Promise<void> {
@@ -256,27 +252,6 @@
 			onsaved(result);
 		} catch (e) {
 			error = messageOf(e, 'Не удалось загрузить сохранённую версию');
-		} finally {
-			busy = false;
-		}
-	}
-	async function overwriteSaved(): Promise<void> {
-		if (busy || pendingRestore) return;
-		errors = validateDraft(draft.segments, detail.duration);
-		if (errors.length) return;
-		busy = true;
-		error = '';
-		try {
-			const current = await fetchApi<EditorDetail>('GET', `/api/saved-transcriptions/${detail.id}`);
-			const result = await fetchApi<EditorDetail>('PUT', `/api/saved-transcriptions/${detail.id}`, {
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload(current.revision))
-			});
-			adopt(result);
-			onsaved(result);
-		} catch (e) {
-			if (e instanceof ApiError && e.status === 409) error = 'Расшифровка снова изменилась. Загрузите сохранённую версию и перенесите правки.';
-			else error = messageOf(e, 'Не удалось перезаписать расшифровку');
 		} finally {
 			busy = false;
 		}
@@ -311,7 +286,6 @@
 	function applyVersion(version: number, next: Draft): void {
 		applyChange(next);
 		pendingRestore = null;
-		mismatch = false;
 		if (version === 0) versions = null;
 	}
 	function chooseVersionText(source: 'fullText' | 'turns'): void {
@@ -416,13 +390,13 @@
 			<p>Сохранённый текст отличается от реплик — старый редактор правил только текст. Выберите, что оставить в редакторе.</p>
 			<div class="row">
 				<button class="btn btn-secondary" onclick={useFullText}>Взять сохранённый текст одной репликой</button>
-				<button class="btn btn-secondary" onclick={() => (mismatch = false)}>Оставить реплики</button>
+				<button class="btn btn-secondary" onclick={() => change({ ...draft, replaceTranscript: true })}>Оставить реплики</button>
 			</div>
 		</div>
 	{/if}
 
 	<div class="toolbar">
-		<button class="btn btn-primary" onclick={save} disabled={busy || !!pendingRestore || !dirty}>{busy ? 'Сохранение…' : 'Сохранить'}</button>
+		<button class="btn btn-primary" onclick={() => save('save')} disabled={saveMode !== 'save'}>{busy ? 'Сохранение…' : 'Сохранить'}</button>
 		<button class="btn btn-secondary" onclick={undo} disabled={busy || !undoStack.length}>Отменить</button>
 		<button class="btn btn-secondary" onclick={redo} disabled={busy || !redoStack.length}>Повторить</button>
 		<button class="btn btn-secondary" onclick={openAnalysis} disabled={!plainText.trim()}>Открыть анализ</button>
@@ -440,7 +414,7 @@
 			Расшифровка изменена в другом окне. Ваши правки остаются в редакторе.
 			<div class="row">
 				<button class="btn btn-secondary" onclick={reloadSaved} disabled={busy}>Загрузить сохранённую версию</button>
-				<button class="btn btn-secondary" onclick={overwriteSaved} disabled={busy || !!pendingRestore}>Перезаписать её моими правками</button>
+				<button class="btn btn-secondary" onclick={() => save('overwrite')} disabled={saveMode !== 'overwrite'}>Перезаписать её моими правками</button>
 			</div>
 		</div>
 	{/if}

@@ -27,23 +27,18 @@ WORKDIR /app
 ENV PYTHONPATH=/app
 
 COPY requirements.txt .
-# Package index used inside the image build. Defaults to the LAN devpi mirror so builds reuse its
-# wheel cache; the pipeline's PIP_INDEX_URL never reaches `docker build` without an explicit ARG.
-# Outside the LAN pass --build-arg PIP_INDEX_URL=https://pypi.org/simple
-# pip ignores a plain-HTTP index unless its host is trusted, hence the second ARG.
-ARG PIP_INDEX_URL=http://192.168.1.48:3141/root/pypi/+simple/
-ARG PIP_TRUSTED_HOST=192.168.1.48
-# devpi serves a not-yet-mirrored wheel only after mirroring it in full (up to ~20 min for the large CUDA wheels at ~1 MB/s); pip's defaults (15 s x 5) would abort a cold download.
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_TRUSTED_HOST
 RUN pip install --no-cache-dir --upgrade pip \
-        --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+        --index-url "${PIP_INDEX_URL}" \
         --timeout 1800 --retries 3 \
     && pip install --no-cache-dir \
-        --index-url "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+        --index-url "${PIP_INDEX_URL}" \
         --timeout 1800 --retries 3 \
         -r requirements.txt
 
 COPY gigaam_transcriber/ ./gigaam_transcriber/
-COPY pyproject.toml ./
+COPY pyproject.toml LICENSE ./
 COPY routers/ ./routers/
 COPY api.py ./
 COPY alembic/ ./alembic/

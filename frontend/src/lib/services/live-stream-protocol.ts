@@ -1,12 +1,4 @@
-/**
- * Pure wire/logic module for the Live `pcm_stream_v2` protocol: binary packet
- * framing, the per-source sequence counter and the nonpersistent preview
- * reducer. No DOM, erasable TypeScript only (runs under `node --test`).
- *
- * Binary frame (client -> server): [u8 source tag][u32 LE seq][PCM16LE].
- *   source tag: 1 = mic, 2 = tab. seq starts at 0 per source per epoch.
- *   1..1600 samples per packet.
- */
+/** Wire format: [u8 source (1 mic, 2 tab)][u32 LE seq][1..1600 PCM16LE samples]. Sequence numbers restart per source and epoch. */
 export type LiveSource = 1 | 2;
 export type LiveSourceName = 'mic' | 'tab';
 
@@ -33,11 +25,7 @@ export interface LivePreviewMessage {
 	source: LiveSource;
 	epoch: number;
 	words: LivePreviewWord[];
-	/**
-	 * Pause-commit mode: `words` re-read the source's whole pending buffer, so
-	 * they replace that source's draft instead of being appended; an empty
-	 * `words` list withdraws it.
-	 */
+	/** A pause-mode preview replaces the entire draft for that source. An empty preview clears it. */
 	replace?: boolean;
 }
 
@@ -73,12 +61,7 @@ export function encodePcmPacket(source: LiveSource, seq: number, pcm: Int16Array
 	return bytes;
 }
 
-/**
- * Split PCM into consecutive packets of at most `packetSamples` samples:
- * full packets first, then the remainder (1..packetSamples-1). Nothing in,
- * nothing out. The flush path uses it so a trailing buffer can never exceed
- * the wire limit.
- */
+/** Split into bounded packets, including the partial packet emitted on flush. */
 export function splitPcmPackets(samples: Int16Array, packetSamples: number): Int16Array[] {
 	const size = Math.min(Math.max(1, Math.floor(packetSamples)), MAX_PACKET_SAMPLES);
 	const out: Int16Array[] = [];
@@ -145,12 +128,7 @@ function parseWord(word: unknown): LivePreviewWord | null {
 	};
 }
 
-/**
- * Apply a preview event: words are appended per source, keeping only words
- * numbered above both the committed floor and the last word already shown.
- * A `replace` preview starts the draft over (the previous draft is dropped
- * and its word numbers no longer matter). Previews never touch `segments`.
- */
+/** Append unseen, uncommitted words or replace the draft. Previews never change committed segments. */
 export function applyPreview(state: LiveStreamState, message: LivePreviewMessage): LiveStreamState {
 	const source = message.source;
 	if (!isLiveSource(source)) return state;

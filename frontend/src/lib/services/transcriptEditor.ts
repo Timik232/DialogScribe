@@ -25,6 +25,26 @@ export interface Draft {
 	readonly segments: EditorSegment[];
 	readonly speaker_names: Record<string, string>;
 	readonly highlights: Highlight[];
+	readonly replaceTranscript?: true;
+}
+
+type TranscriptPatch = Partial<Omit<Draft, 'replaceTranscript'>>;
+
+export function transcriptPatch(draft: Draft, saved: Draft): TranscriptPatch {
+	return {
+		...(draft.title !== saved.title ? { title: draft.title } : {}),
+		...(draft.replaceTranscript || JSON.stringify(draft.segments) !== JSON.stringify(saved.segments) ? { segments: draft.segments } : {}),
+		...(JSON.stringify(draft.speaker_names) !== JSON.stringify(saved.speaker_names) ? { speaker_names: draft.speaker_names } : {}),
+		...(JSON.stringify(draft.highlights) !== JSON.stringify(saved.highlights) ? { highlights: draft.highlights } : {})
+	};
+}
+
+export function transcriptSaveMode(
+	patch: TranscriptPatch,
+	state: { readonly busy: boolean; readonly pendingRestore: boolean; readonly mismatch: boolean; readonly conflict: boolean }
+): 'save' | 'overwrite' | null {
+	if (state.busy || state.pendingRestore || (state.mismatch && patch.segments) || !Object.keys(patch).length) return null;
+	return state.conflict ? 'overwrite' : 'save';
 }
 
 export interface VersionContent {
@@ -117,7 +137,8 @@ export function prepareVersionRestore(
 		title: version.title ?? current.title,
 		segments: normalizeSegments(version.segments_json, version.full_text, current.duration),
 		speaker_names: { ...version.speaker_names },
-		highlights: (version.highlights ?? []).map((highlight) => ({ ...highlight }))
+		highlights: (version.highlights ?? []).map((highlight) => ({ ...highlight })),
+		replaceTranscript: true
 	};
 	const fullText = fullTextDiffers(version.full_text, turns.segments)
 		? { ...turns, segments: [{ text: version.full_text, start: 0, end: current.duration }] }

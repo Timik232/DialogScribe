@@ -8,7 +8,7 @@ Baseline: PR #71, a135874.
   sentences, sequential map calls, followed by hierarchical reduction.
 - LLMClient.call: default max_tokens=4096 includes reasoning where supported;
   finish_reason is ignored and missing content becomes an empty string.
-- context_utils.py: unknown model fallback 128000, including timur_model.
+- context_utils.py: unknown model fallback 128000, including local-chat.
   cl100k_base with 10% margin is an estimate, not the actual backend tokenizer.
 - _hierarchical_reduce:529 compares remaining budget (already subtracting
   combined input) to the input length again. Group sizing uses a prefix
@@ -104,7 +104,7 @@ Example operator configuration **only after verifying current routing**:
 
 ```dotenv
 SUMMARY_STRATEGY=auto
-SUMMARY_MODEL_LIMITS='{"timur_model":{"context_tokens":393216,"input_tokens":262144,"output_tokens":131072}}'
+SUMMARY_MODEL_LIMITS='{"local-chat":{"context_tokens":393216,"input_tokens":262144,"output_tokens":131072}}'
 ```
 
 The values above are the archived model configuration, not verified current

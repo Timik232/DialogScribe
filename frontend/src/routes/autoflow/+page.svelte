@@ -168,7 +168,7 @@
 		return `${(seconds / 60).toFixed(1)} мин`;
 	}
 
-	function onFileSelected(file: File): void {
+	function onFileSelected(file: File | null): void {
 		selectedFile = file;
 		error = '';
 	}
@@ -217,7 +217,8 @@
 	}
 
 	async function startAutoflow(): Promise<void> {
-		if (!selectedFile) return;
+		const file = selectedFile;
+		if (!file) return;
 
 		loading = true;
 		error = '';
@@ -238,7 +239,7 @@
 				return;
 			}
 
-			const fileBuffer = await selectedFile.arrayBuffer();
+			const fileBuffer = await file.arrayBuffer();
 
 			const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 			const wsUrl = `${wsProtocol}//${window.location.host}/api/autoflow/ws`;
@@ -254,7 +255,7 @@
 				ws.send(JSON.stringify({
 					type: 'meta',
 					bytes: fileBuffer.byteLength,
-					filename: selectedFile!.name,
+					filename: file.name,
 					template_key: templateKey,
 					diarization_mode: diarizationMode,
 					denoise: denoiseMode,

@@ -2,7 +2,6 @@
 
 import html
 import logging
-from typing import Optional
 
 import nh3
 
@@ -122,17 +121,7 @@ def _transcription_to_pdf_html(result: TranscriptionResult) -> str:
 
 
 def export_docx_transcription(result: TranscriptionResult, output_path: str) -> str:
-    """Export transcription to DOCX format.
-
-    Speaker names are pre-substituted at the _result_from_dict level in routers/exports.py.
-
-    Args:
-        result: TranscriptionResult to export
-        output_path: Path to save the DOCX file
-
-    Returns:
-        Path to the created file
-    """
+    """Write DOCX using the speaker names already resolved by the export route."""
     from docx import Document
     from docx.shared import Pt
 
@@ -191,16 +180,7 @@ def export_docx_transcription(result: TranscriptionResult, output_path: str) -> 
 
 
 def export_docx_summary(summary_md: str, title: str, output_path: str) -> str:
-    """Export summary markdown to DOCX format.
-
-    Args:
-        summary_md: Markdown text of the summary
-        title: Document title
-        output_path: Path to save the DOCX file
-
-    Returns:
-        Path to the created file
-    """
+    """Render a Markdown summary as a Word document."""
     import markdown as md_lib
     from docx import Document
 
@@ -219,18 +199,7 @@ def export_docx_summary(summary_md: str, title: str, output_path: str) -> str:
 
 
 def export_pdf_transcription(result: TranscriptionResult, output_path: str) -> str:
-    """Export transcription to PDF format.
-
-    Uses HTML -> weasyprint pipeline.
-    Speaker names are pre-substituted at the _result_from_dict level in routers/exports.py.
-
-    Args:
-        result: TranscriptionResult to export
-        output_path: Path to save the PDF file
-
-    Returns:
-        Path to the created file
-    """
+    """Render the transcript as PDF with WeasyPrint. The export route resolves speaker names."""
     from weasyprint import HTML
 
     html_content = _transcription_to_pdf_html(result)
@@ -239,16 +208,7 @@ def export_pdf_transcription(result: TranscriptionResult, output_path: str) -> s
 
 
 def export_pdf_summary(summary_md: str, title: str, output_path: str) -> str:
-    """Export summary markdown to PDF format.
-
-    Args:
-        summary_md: Markdown text of the summary
-        title: Document title
-        output_path: Path to save the PDF file
-
-    Returns:
-        Path to the created file
-    """
+    """Render a Markdown summary as PDF."""
     import markdown as md_lib
     from weasyprint import HTML
 
@@ -277,17 +237,7 @@ pre {{ white-space: pre-wrap; }}
 
 
 def export_pdf_mindmap(mindmap_md: str, output_path: str) -> str:
-    """Export mind map to PDF format.
-
-    Uses static fallback HTML (no JS) for weasyprint compatibility.
-
-    Args:
-        mindmap_md: Markdown text of the mind map
-        output_path: Path to save the PDF file
-
-    Returns:
-        Path to the created file
-    """
+    """Use static HTML for PDF export because WeasyPrint does not run Markmap scripts."""
     from gigaam_transcriber.mindmap import render_mindmap_fallback
     from weasyprint import HTML
 

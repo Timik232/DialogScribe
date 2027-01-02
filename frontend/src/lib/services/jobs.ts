@@ -51,16 +51,7 @@ export interface PollerOptions<T extends PollableJob = JobStatus> {
 	onError?: (err: unknown) => void;
 }
 
-/**
- * Polls a background job until it reaches a terminal state.
- *
- * Design notes (docs/design/background-jobs.md): short polling requests
- * survive every proxy idle timeout and page reloads, unlike long-lived
- * HTTP responses or WebSockets on mobile. When the tab becomes hidden the
- * interval backs off (mobile OSes throttle background timers anyway);
- * returning to the tab triggers an immediate poll so the user sees the
- * result the moment they come back.
- */
+/** Back off when hidden or offline; poll immediately when the user returns. */
 export class JobPoller<T extends PollableJob = JobStatus> {
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private cancelled = false;

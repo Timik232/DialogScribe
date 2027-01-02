@@ -1,49 +1,15 @@
-"""
-GigaAM Transcriber - микробиблиотека для транскрипции аудио и видео.
+"""Транскрипция аудио и видео через LiteLLM.
 
-Использует LiteLLM ASR-шлюз (gigaamv3) для транскрипции
-с поддержкой диаризации спикеров через pyannote.
+``none`` возвращает сплошной текст, ``segments`` — фразы с таймкодами.
+Для разметки спикеров используйте ``hybrid`` или ``pyannote``.
 
-Примеры использования:
-
-    >>> from gigaam_transcriber import GigaAMTranscriber
-
-    >>> # Простая транскрипция
-    >>> transcriber = GigaAMTranscriber(api_key="<LITELLM_API_KEY>")
-    >>> result = transcriber.transcribe("audio.wav")
-    >>> print(result.text)
-
-    >>> # С диаризацией
-    >>> result = transcriber.transcribe("meeting.mp4", diarization="pyannote")
-    >>> for seg in result.segments:
-    ...     print(f"{seg.speaker}: {seg.text}")
-
-    >>> # Сохранение в файл
-    >>> result.save("transcript.json", format="json")
-
-    >>> # Контекстный менеджер для освобождения ресурсов
-    >>> with GigaAMTranscriber() as transcriber:
-    ...     result = transcriber.transcribe("audio.wav")
-
-ASR бэкенд:
-- LiteLLM-шлюз → gigaamv3 (по умолчанию)
-
-Режимы диаризации:
-- "none" - без диаризации (сплошной текст одним сегментом)
-- "pyannote" - полная диаризация через pyannote/speaker-diarization-3.1
-- "hybrid" - легковесный подход: VAD + эмбеддинги + кластеризация
-- "segments" - без спикеров: обычная транскрибация по фразам (VAD/паузы),
-  у каждого сегмента свой start/end - таймкоды фраз
-
-Форматы вывода:
-- "txt" - текстовый формат с временными метками
-- "json" - полный JSON с метаданными
-- "srt" - субтитры SubRip
-- "vtt" - субтитры WebVTT
+    with GigaAMTranscriber() as transcriber:
+        result = transcriber.transcribe("meeting.mp4", diarization="hybrid")
+        result.save("transcript.json", format="json")
 """
 
 __version__ = "0.1.0"
-__author__ = "GigaAM Transcriber"
+__author__ = "Тимур Комолов"
 
 # Основной класс
 from .transcriber import GigaAMTranscriber, create_transcriber
@@ -127,26 +93,8 @@ def transcribe(
     api_key: str | None = None,
     **kwargs,
 ) -> TranscriptionResult:
-    """
-    Быстрая транскрипция файла.
-
-    Это удобная функция для быстрого использования без создания
-    экземпляра GigaAMTranscriber.
-
-    Args:
-        input_path: Путь к аудио или видео файлу
-        output_path: Путь для сохранения результата (опционально)
-        diarization: Режим диаризации ("none", "pyannote", "hybrid", "segments")
-        api_key: API ключ ASR-шлюза (по умолчанию LITELLM_API_KEY/LLM_API_KEY)
-        **kwargs: Дополнительные параметры
-
-    Returns:
-        TranscriptionResult с текстом и сегментами
-
-    Пример:
-        >>> from gigaam_transcriber import transcribe
-        >>> result = transcribe("meeting.mp4", diarization="pyannote")
-        >>> print(result.text)
+    """Распознать файл и при наличии output_path сохранить результат.
+    Без api_key используется LITELLM_API_KEY или LLM_API_KEY.
     """
     with GigaAMTranscriber(api_key=api_key, **kwargs) as t:
         return t.transcribe(

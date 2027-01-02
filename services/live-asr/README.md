@@ -99,9 +99,9 @@ digest is pinned through a reviewed PR.
   `GIT_REF=ci-<sha8>` (annotated tag on the release commit), `CONTEXT=.`,
   `DOCKERFILE=services/live-asr/Dockerfile.gpu`,
   `IMAGE=dialogscribe-live-asr`, `TAG=gpu-<sha8>`, pushing
-  `192.168.1.47:7002/dialogscribe-live-asr:gpu-<sha8>`.
+  `${LIVE_ASR_REPOSITORY}:gpu-<sha8>`.
 - Pin: set the pushed digest in the Arch `.env` as
-  `LIVE_ASR_IMAGE=192.168.1.47:7002/dialogscribe-live-asr@sha256:<digest>`
+  `LIVE_ASR_IMAGE=${LIVE_ASR_REPOSITORY}@sha256:<digest>`
   (never a tag), then start with the `live-asr` Compose profile.
 - Unverified until that build: cu126 wheel resolution through the Jenkins pip
   mirror, the wheel set against the Arch driver, first model load inside the

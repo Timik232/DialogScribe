@@ -22,6 +22,7 @@ import gigaam_transcriber.ws_protocol as ws_protocol
 import routers.live_hints as live_hints_router
 from gigaam_transcriber import live_hints_service
 from gigaam_transcriber.auth import create_access_token
+from gigaam_transcriber.exceptions import ASRError
 
 USER_ID = "11111111-1111-1111-1111-111111111111"
 
@@ -94,6 +95,44 @@ def expect_close(ws, code: int) -> None:
 
 
 class TestLiveHintsWsProtocol:
+    @pytest.mark.parametrize("asr_result", ["final words", ASRError("offline"), None])
+    def test_legacy_stop_reports_short_final_chunk(self, ws_env, monkeypatch, asr_result):
+        app = make_app(monkeypatch)
+        provider = AsyncMock()
+        if isinstance(asr_result, ASRError):
+            provider.transcribe_raw.side_effect = asr_result
+        else:
+            provider.transcribe_raw.return_value = asr_result
+        monkeypatch.setattr(live_hints_service, "get_asr_provider", lambda **_: provider)
+        monkeypatch.setattr(live_hints_router, "AudioAdapter", live_hints_service.AudioAdapter)
+        audio = (
+            b"undecodable"
+            if asr_result is None else subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1",
+                 "-c:a", "libopus", "-f", "webm", "pipe:1"],
+                timeout=10,
+            )
+        )
+
+        with TestClient(app) as client, client.websocket_connect("/api/live-hints/ws") as ws:
+            ws.send_text(auth_frame())
+            assert ws.receive_json()["type"] == "auth_ok"
+            ws.send_json({"type": "session_config", "template_key": "meeting", "hints_enabled": False})
+            assert ws.receive_json()["status"] == "ready"
+            ws.send_bytes(b"\x01" + audio)
+            ws.send_json({"type": "stop"})
+
+            if isinstance(asr_result, str):
+                reply = ws.receive_json()
+                assert (reply["type"], reply["text"]) == ("transcript", asr_result)
+            elif isinstance(asr_result, ASRError):
+                assert ws.receive_json()["code"] == "asr"
+            else:
+                assert ws.receive_json()["status"] == "invalid_chunk"
+            stopped = ws.receive_json()
+            assert stopped["type"] == "stopped"
+            assert stopped["incomplete"] is not isinstance(asr_result, str)
+
     def test_auth_config_audio_transcript_feedback(self, ws_env, monkeypatch):
         app = make_app(monkeypatch, asr_texts=["привет мир", "ответ оппонента"])
         with TestClient(app) as client:

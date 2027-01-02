@@ -41,6 +41,7 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+.ci-artifacts/
 *.cover
 *.py,cover
 .hypothesis/
@@ -74,6 +75,7 @@ venv.bak/
 
 # Environment variables
 .env
+.env.dev
 .env.local
 .env.*.local
 
@@ -153,8 +155,9 @@ frontend/node_modules/
 frontend/.svelte-kit/
 frontend/build/
 
-# Sisyphus work tracking (local only)
+# Local workspaces
 .sisyphus/
+.omo/
 
 # Playwright MCP state
 .playwright-mcp/

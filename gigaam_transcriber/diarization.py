@@ -1,10 +1,4 @@
-"""
-Модуль диаризации спикеров для GigaAM Transcriber.
-
-Поддерживает:
-- pyannote: Полная диаризация через pyannote/speaker-diarization-3.1
-- hybrid: Гибридный подход с VAD + эмбеддинги + кластеризация
-"""
+"""Разметка спикеров через pyannote или кластеризацию эмбеддингов участков речи."""
 
 import logging
 import os
@@ -27,12 +21,8 @@ SPEECHBRAIN_EMBEDDING_REVISION = "speechbrain/spkrec-ecapa-voxceleb"
 # назначить соседа после кластеризации
 SPEAKER_UNKNOWN = "SPEAKER_UNKNOWN"
 
-# Гибридная диаризация: сегментация и оценка числа спикеров.
-# DIARIZATION_HYBRID_SEGMENTER: gigaam_vad (нейронный VAD GigaAM v4) | silence
-#   (порог тишины pydub, прежнее поведение);
-# DIARIZATION_SPEAKER_COUNT_METHOD: threshold | eigengap | off (всегда 2 спикера,
-#   прежнее поведение) — применяется, только когда num_speakers не задан.
-# Пустое DIARIZATION_HYBRID_SEGMENTER — как незаданное.
+# Режимы segments и hybrid используют один сегментатор. Число спикеров
+# оценивается только для hybrid, если пользователь не задал его явно.
 HYBRID_SEGMENTER = (
     os.getenv("DIARIZATION_HYBRID_SEGMENTER", "gigaam_vad").strip().lower() or "gigaam_vad"
 )
@@ -106,17 +96,17 @@ CacheKey = Tuple[str, str, str, str]
 
 class _DiarizationModelCache:
     """Процесс-широкий кэш моделей диаризации.
-    
+
     Ключ — (backend, revision, device, dtype). Загрузка модели
     сериализуется локом кэша (одна загрузка на ключ), а небезопасный
     совместный инференс — отдельным локом на запись кэша.
     """
-    
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._models: Dict[CacheKey, Any] = {}
         self._inference_locks: Dict[CacheKey, threading.Lock] = {}
-    
+
     @staticmethod
     def make_key(
         backend: str,
@@ -125,7 +115,7 @@ class _DiarizationModelCache:
         dtype: str,
     ) -> CacheKey:
         return (backend, revision, device, dtype)
-    
+
     def get_or_load(self, key: CacheKey, factory: Callable[[], Any]) -> Any:
         """Получить модель из кэша, при необходимости загрузив один раз."""
         with self._lock:
@@ -134,14 +124,14 @@ class _DiarizationModelCache:
                 self._models[key] = factory()
                 self._inference_locks[key] = threading.Lock()
             return self._models[key]
-    
+
     def inference_lock(self, key: CacheKey) -> threading.Lock:
         """Лок, сериализующий инференс модели с данным ключом."""
         with self._lock:
             if key not in self._inference_locks:
                 raise KeyError(f"Модель для ключа {key!r} не загружена")
             return self._inference_locks[key]
-    
+
     def release(self, key: Optional[CacheKey] = None) -> List[CacheKey]:
         """Освободить записи кэша (все или одну); идемпотентно."""
         with self._lock:
@@ -154,11 +144,11 @@ class _DiarizationModelCache:
                 self._models.pop(key, None)
                 self._inference_locks.pop(key, None)
             return released
-    
+
     def keys(self) -> List[CacheKey]:
         with self._lock:
             return list(self._models)
-    
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._models)
@@ -187,13 +177,9 @@ def release_diarization_models() -> list[CacheKey | str]:
 
 class DiarizationManager:
     """Менеджер диаризации спикеров."""
-    
-    # fp16-автокаст для GPU-инференса: −37% peak VRAM, −29% времени
-    # (бенчмарк 2026-10-23, 5.5-мин аудио: 11.9с → 8.5с, 1629→1019 МБ).
-    # Веса остаются fp32 — batch_norm-слои pyannote не переносят каст весов.
-    # Выход диаризации чувствителен к точности: на тест-файле fp32 даёт 5
-    # спикеров, autocast — 2; включается опционально через env
-    # DIARIZATION_FP16 (значения 1/true/yes), по умолчанию выключен.
+
+    # Автокаст может изменить число найденных спикеров, поэтому он выключен
+    # по умолчанию. Веса остаются в FP32 из-за batch normalization в pyannote.
     FP16_ENV = "DIARIZATION_FP16"
 
     def __init__(
@@ -204,16 +190,7 @@ class DiarizationManager:
         max_speakers: Optional[int] = None,
         dtype: str = "float32",
     ):
-        """
-        Инициализация менеджера диаризации.
-        
-        Args:
-            hf_token: HuggingFace токен для доступа к pyannote моделям
-            device: Устройство ("auto", "cuda", "cpu")
-            min_speakers: Минимальное количество спикеров
-            max_speakers: Максимальное количество спикеров
-            dtype: Тип данных модели (часть ключа кэша)
-        """
+        """Устройство и точность модели входят в ключ кэша pyannote."""
         self.hf_token = hf_token or os.getenv("HF_TOKEN")
         self.device = self._resolve_device(device)
         self._allow_cpu_retry = device == "auto" and self.device == "cuda"
@@ -221,14 +198,14 @@ class DiarizationManager:
         self.min_speakers = min_speakers
         self.max_speakers = max_speakers
         self.dtype = dtype
-        
+
         self._pipeline = None
-    
+
     def _cache_key(self) -> CacheKey:
         return _model_cache.make_key(
             "pyannote", PYANNOTE_PIPELINE_REVISION, self.device, self.dtype
         )
-    
+
     def _fp16_autocast_enabled(self) -> bool:
         """Включён ли fp16-автокаст для GPU-инференса (env DIARIZATION_FP16).
 
@@ -238,7 +215,7 @@ class DiarizationManager:
         if self.device != "cuda":
             return False
         return os.getenv(self.FP16_ENV, "").strip().lower() in {"1", "true", "yes"}
-    
+
     def _resolve_device(self, device: str) -> str:
         """Определение устройства."""
         if device == "auto":
@@ -248,7 +225,7 @@ class DiarizationManager:
             except ImportError:
                 return "cpu"
         return device
-    
+
     @property
     def pipeline(self):
         """Ленивая загрузка pipeline диаризации (процесс-широкий кэш)."""
@@ -257,12 +234,12 @@ class DiarizationManager:
                 self._cache_key(), self._load_pipeline
             )
         return self._pipeline
-    
+
     def _load_pipeline(self):
         """Загрузка pyannote pipeline."""
         if not self.hf_token:
             raise HFTokenMissingError()
-        
+
         try:
             from pyannote.audio import Pipeline
             import torch
@@ -271,7 +248,7 @@ class DiarizationManager:
                 "pyannote.audio не установлен. "
                 "Установите: pip install pyannote.audio"
             )
-        
+
         try:
             import torch.serialization
             from torch.torch_version import TorchVersion
@@ -290,7 +267,7 @@ class DiarizationManager:
             torch.serialization.add_safe_globals(safe_globals_to_add)
         except (ImportError, AttributeError):
             pass
-        
+
         # Устанавливаем токен для huggingface_hub
         try:
             from huggingface_hub import login
@@ -299,15 +276,15 @@ class DiarizationManager:
                 login(token=self.hf_token, add_to_git_credential=False)
         except Exception as e:
             logger.debug(f"Не удалось установить токен через huggingface_hub: {e}")
-        
+
         # Список моделей для попытки загрузки
         models_to_try = [
             "pyannote/speaker-diarization-3.1",
             "pyannote/speaker-diarization",
         ]
-        
+
         last_error = None
-        
+
         pipeline = None
         for model_id in models_to_try:
             try:
@@ -324,7 +301,7 @@ class DiarizationManager:
                         model_id,
                         use_auth_token=self.hf_token
                     )
-                
+
                 if pipeline is not None:
                     logger.info(f"Модель {model_id} загружена успешно")
                     break
@@ -337,7 +314,7 @@ class DiarizationManager:
             except Exception as e:
                 last_error = e
                 error_str = str(e)
-                
+
                 # Проверяем на ошибку доступа
                 if "403" in error_str or "gated" in error_str.lower() or "authorized" in error_str.lower():
                     logger.warning(
@@ -358,12 +335,12 @@ class DiarizationManager:
                 error_str = str(last_error)
                 if "403" in error_str or "gated" in error_str.lower():
                     raise DiarizationError(
-                        f"Нет доступа к моделям диаризации. "
-                        f"Примите условия использования на HuggingFace:\n"
-                        f"- https://huggingface.co/pyannote/speaker-diarization-3.1\n"
-                        f"- https://huggingface.co/pyannote/segmentation-3.0\n"
-                        f"- https://huggingface.co/pyannote/speaker-diarization\n"
-                        f"\nПосле принятия условий повторите попытку.",
+                        "Нет доступа к моделям диаризации. "
+                        "Примите условия использования на HuggingFace:\n"
+                        "- https://huggingface.co/pyannote/speaker-diarization-3.1\n"
+                        "- https://huggingface.co/pyannote/segmentation-3.0\n"
+                        "- https://huggingface.co/pyannote/speaker-diarization\n"
+                        "\nПосле принятия условий повторите попытку.",
                         cause=last_error
                     )
                 else:
@@ -373,7 +350,7 @@ class DiarizationManager:
                     )
             else:
                 raise DiarizationError("Не удалось загрузить модель диаризации")
-        
+
         # Проверяем, что pipeline загрузился
         if pipeline is None:
             raise DiarizationError(
@@ -385,13 +362,13 @@ class DiarizationManager:
                 "   - https://huggingface.co/pyannote/segmentation-3.0\n"
                 "3. Токен имеет права 'read'"
             )
-        
+
         # Перемещение на устройство
         device = torch.device(self.device)
         pipeline = pipeline.to(device)
-        
+
         return pipeline
-    
+
     def diarize(
         self,
         audio_path: Path | str,
@@ -399,24 +376,15 @@ class DiarizationManager:
         min_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> List[SpeakerSegment]:
-        """
-        Выполнить диаризацию аудио файла.
-        
-        Args:
-            audio_path: Путь к аудио файлу (должен быть WAV, 16kHz, mono)
-            num_speakers: Точное количество спикеров (если известно)
-            min_speakers: Минимальное количество спикеров
-            max_speakers: Максимальное количество спикеров
-            
-        Returns:
-            Список сегментов с информацией о спикерах
+        """Разметить спикеров в монофоническом WAV 16 кГц.
+        Если число спикеров известно, передайте num_speakers.
         """
         audio_path = Path(audio_path)
-        
+
         # Использование параметров по умолчанию
         min_speakers = min_speakers or self.min_speakers
         max_speakers = max_speakers or self.max_speakers
-        
+
         try:
             # Подготовка параметров
             kwargs = {}
@@ -427,7 +395,7 @@ class DiarizationManager:
                     kwargs["min_speakers"] = min_speakers
                 if max_speakers is not None:
                     kwargs["max_speakers"] = max_speakers
-            
+
             # Инференс общей модели сериализуется локом кэша:
             # совместный GPU-вызов небезопасен между потоками
             pipeline = self.pipeline
@@ -440,7 +408,7 @@ class DiarizationManager:
                             diarization = pipeline(str(audio_path), **kwargs)
                     else:
                         diarization = pipeline(str(audio_path), **kwargs)
-            
+
             # Преобразование результатов
             segments = []
             if hasattr(diarization, 'itertracks'):
@@ -461,15 +429,15 @@ class DiarizationManager:
                     ))
             else:
                 logger.warning("Неизвестный формат результата диаризации: %s", type(diarization))
-            
+
             # Сортировка по времени
             segments.sort(key=lambda s: s.start)
-            
+
             # Переименование спикеров в человекочитаемый формат
             segments = self._rename_speakers(segments)
-            
+
             return segments
-            
+
         except DiarizationError:
             raise
         except Exception as e:
@@ -484,14 +452,14 @@ class DiarizationManager:
         logger.warning("pyannote: недостаточно видеопамяти, повтор на CPU")
         cpu = DiarizationManager(hf_token=self.hf_token, device="cpu", dtype=self.dtype)
         return cpu.diarize(audio_path, num_speakers, min_speakers, max_speakers)
-    
+
     def _rename_speakers(
-        self, 
+        self,
         segments: List[SpeakerSegment]
     ) -> List[SpeakerSegment]:
         """
         Переименование спикеров в человекочитаемый формат.
-        
+
         SPEAKER_00 -> Спикер №1
         SPEAKER_01 -> Спикер №2
         """
@@ -502,52 +470,40 @@ class DiarizationManager:
             if seg.speaker not in seen:
                 seen.add(seg.speaker)
                 speaker_order.append(seg.speaker)
-        
+
         # Создаём маппинг
         speaker_map = {
-            old_name: f"Спикер №{i+1}" 
+            old_name: f"Спикер №{i+1}"
             for i, old_name in enumerate(speaker_order)
         }
-        
+
         # Применяем переименование
         for seg in segments:
             seg.speaker = speaker_map.get(seg.speaker, seg.speaker)
-        
+
         return segments
-    
+
     def map_speakers_to_transcription(
         self,
         transcription_segments: List[TranscriptionSegment],
         speaker_segments: List[SpeakerSegment],
     ) -> List[TranscriptionSegment]:
-        """
-        Сопоставление транскрипции с диаризацией по временным меткам.
-        
-        Для каждого сегмента транскрипции определяется спикер
-        на основе временного пересечения с сегментами диаризации.
-        
-        Args:
-            transcription_segments: Сегменты транскрипции
-            speaker_segments: Сегменты диаризации
-            
-        Returns:
-            Сегменты транскрипции с присвоенными спикерами
-        """
+        """Назначить спикеров по пересечению интервалов речи с репликами."""
         for trans_seg in transcription_segments:
             # Находим midpoint сегмента транскрипции
             midpoint = (trans_seg.start + trans_seg.end) / 2
-            
+
             # Ищем спикера, говорившего в этот момент
             speaker = self._find_speaker_at_time(midpoint, speaker_segments)
-            
+
             # Если не нашли по midpoint, ищем по максимальному пересечению
             if speaker is None:
                 speaker = self._find_speaker_by_overlap(trans_seg, speaker_segments)
-            
+
             trans_seg.speaker = speaker
-        
+
         return transcription_segments
-    
+
     def _find_speaker_at_time(
         self,
         time: float,
@@ -558,7 +514,7 @@ class DiarizationManager:
             if seg.start <= time <= seg.end:
                 return seg.speaker
         return None
-    
+
     def _find_speaker_by_overlap(
         self,
         trans_seg: TranscriptionSegment,
@@ -569,28 +525,28 @@ class DiarizationManager:
         """
         max_overlap = 0
         best_speaker = None
-        
+
         for sp_seg in speaker_segments:
             # Вычисляем пересечение
             overlap_start = max(trans_seg.start, sp_seg.start)
             overlap_end = min(trans_seg.end, sp_seg.end)
             overlap = max(0, overlap_end - overlap_start)
-            
+
             if overlap > max_overlap:
                 max_overlap = overlap
                 best_speaker = sp_seg.speaker
-        
+
         return best_speaker
 
 
 class HybridDiarization:
     """
     Гибридная диаризация: VAD + эмбеддинги + кластеризация.
-    
+
     Этот подход легче и быстрее полной pyannote диаризации,
     но может быть менее точным.
     """
-    
+
     def __init__(
         self,
         hf_token: Optional[str] = None,
@@ -598,15 +554,7 @@ class HybridDiarization:
         num_clusters: Optional[int] = None,
         dtype: str = "float32",
     ):
-        """
-        Инициализация гибридной диаризации.
-        
-        Args:
-            hf_token: HuggingFace токен
-            device: Устройство
-            num_clusters: Ожидаемое количество спикеров
-            dtype: Тип данных модели (часть ключа кэша)
-        """
+        """Настроить кластеризацию голосов. Точность модели входит в ключ кэша."""
         self.hf_token = hf_token or os.getenv("HF_TOKEN")
         if device == "auto":
             import torch
@@ -615,15 +563,15 @@ class HybridDiarization:
         logger.info("Гибридная диаризация: устройство %s", self.device)
         self.num_clusters = num_clusters
         self.dtype = dtype
-        
+
         self._embedding_model = None
         self._vad_model = None
-    
+
     def _cache_key(self) -> CacheKey:
         return _model_cache.make_key(
             "speechbrain", SPEECHBRAIN_EMBEDDING_REVISION, self.device, self.dtype
         )
-    
+
     def _load_embedding_model(self):
         """Загрузка модели эмбеддингов спикера (фабрика для кэша)."""
         try:
@@ -633,13 +581,13 @@ class HybridDiarization:
                 "speechbrain не установлен. "
                 "Установите: pip install speechbrain"
             )
-        
+
         return EncoderClassifier.from_hparams(
             source=SPEECHBRAIN_EMBEDDING_REVISION,
             savedir="pretrained_models/spkrec-ecapa-voxceleb",
             run_opts={"device": self.device}
         )
-    
+
     def _get_embedding_model(self):
         """Модель эмбеддингов из процесс-широкого кэша."""
         if self._embedding_model is None:
@@ -647,24 +595,14 @@ class HybridDiarization:
                 self._cache_key(), self._load_embedding_model
             )
         return self._embedding_model
-    
+
     def diarize(
         self,
         audio_path: Path | str,
         speech_segments: List[Tuple[float, float]],
         num_speakers: Optional[int] = None,
     ) -> List[SpeakerSegment]:
-        """
-        Гибридная диаризация.
-        
-        Args:
-            audio_path: Путь к аудио
-            speech_segments: Сегменты речи от VAD [(start, end), ...]
-            num_speakers: Количество спикеров
-            
-        Returns:
-            Сегменты с метками спикеров
-        """
+        """Определить спикеров для интервалов речи (start, end), выделенных VAD."""
         try:
             import numpy as np
             import torchaudio
@@ -681,33 +619,33 @@ class HybridDiarization:
                 "Установите: pip install scikit-learn torchaudio",
                 cause=e
             )
-        
+
         # Не задано — число спикеров оценивается по эмбеддингам; метод ``off``
         # сохраняет прежнее поведение (всегда 2 кластера)
         num_speakers = num_speakers or self.num_clusters
         if num_speakers is None and HYBRID_SPEAKER_COUNT_METHOD == "off":
             num_speakers = HYBRID_LEGACY_SPEAKERS
-        
+
         # Загружаем аудио
         waveform, sr = torchaudio.load(str(audio_path))
         if waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
-        
+
         # Ресэмплинг если нужно
         target_sr = 16000
         if sr != target_sr:
             resampler = torchaudio.transforms.Resample(sr, target_sr)
             waveform = resampler(waveform)
-        
+
         records = self._embed_segments(speech_segments, waveform, target_sr)
-        
+
         if len(records) < 2:
             # Недостаточно сегментов для кластеризации
             return [
                 SpeakerSegment(start=s, end=e, speaker="Спикер №1")
                 for s, e in speech_segments
             ]
-        
+
         # Кластеризация
         embeddings = np.array([record[2] for record in records])
         durations = np.array([record[1][1] - record[1][0] for record in records])
@@ -749,13 +687,13 @@ class HybridDiarization:
             )
         # «Спикер №1» — тот, кто говорит первым; id кластеров AHC произвольны
         labels = renumber_by_first_appearance(np.asarray(labels))
-        
+
         # Метки применяются ТОЛЬКО к записям с эмбеддингами
         labeled_speakers = {
             record[0]: f"Спикер №{label + 1}"
             for record, label in zip(records, labels)
         }
-        
+
         # Результат сохраняет количество и порядок входных сегментов;
         # пропущенным сегментам назначается ближайший во времени сосед
         result = []
@@ -766,9 +704,9 @@ class HybridDiarization:
                     start, end, labeled_speakers, speech_segments
                 )
             result.append(SpeakerSegment(start=start, end=end, speaker=speaker))
-        
+
         return result
-    
+
     def _embed_segments(
         self,
         speech_segments: list[tuple[float, float]],
@@ -809,24 +747,24 @@ class HybridDiarization:
         speech_segments: List[Tuple[float, float]],
     ) -> str:
         """Найти детерминированного ближайшего во времени соседа с меткой.
-        
+
         Расстояние — доля зазора между сегментами (0 при пересечении);
         при равенстве выбирается сегмент с меньшим исходным индексом.
         Если размеченных сегментов нет — SPEAKER_UNKNOWN.
         """
         best_index = None
         best_distance = None
-        
+
         for index in labeled_speakers:
             other_start, other_end = speech_segments[index]
             distance = max(0.0, other_start - end, start - other_end)
-            
+
             if (best_distance is None
                     or distance < best_distance
                     or (distance == best_distance and index < best_index)):
                 best_distance = distance
                 best_index = index
-        
+
         if best_index is None:
             return SPEAKER_UNKNOWN
         return labeled_speakers[best_index]
@@ -837,17 +775,7 @@ def get_diarization_manager(
     device: str = "auto",
     **kwargs
 ) -> DiarizationManager:
-    """
-    Получить менеджер диаризации.
-    
-    Args:
-        hf_token: HuggingFace токен
-        device: Устройство
-        **kwargs: Дополнительные параметры
-        
-    Returns:
-        Экземпляр DiarizationManager
-    """
+    """Создать менеджер диаризации с заданными параметрами."""
     return DiarizationManager(
         hf_token=hf_token,
         device=device,

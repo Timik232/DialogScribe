@@ -1,11 +1,4 @@
-"""Event Detector for Live Advisor Agent.
-
-Detects events in the transcript stream that should trigger hint generation:
-- Speech pauses (>2 seconds)
-- Keyword matches (price, objection, competitor terms)
-- Timer fallback (configurable interval)
-- Event deduplication
-"""
+"""Trigger live hints on pauses, keyword matches or a timer."""
 
 import re
 import time
@@ -48,14 +41,7 @@ class TriggerEvent:
 
 
 class EventDetector:
-    """Detects events in transcript stream for triggering hint generation.
-
-    Features:
-    - Speech pause detection (>2 seconds silence after speech)
-    - Keyword trigger detection (price/objection/competitor terms)
-    - Timer fallback (configurable interval)
-    - Event deduplication (within 3-second window)
-    """
+    """Deduplicate triggers before requesting a live hint."""
 
     def __init__(
         self,
@@ -132,7 +118,6 @@ class EventDetector:
         if not text or not text.strip():
             return None
 
-        # Check price keywords
         for pattern in self._price_patterns:
             match = pattern.search(text)
             if match:
@@ -143,7 +128,6 @@ class EventDetector:
                     keyword_category="price",
                 )
 
-        # Check objection keywords
         for pattern in self._objection_patterns:
             match = pattern.search(text)
             if match:
@@ -154,7 +138,6 @@ class EventDetector:
                     keyword_category="objection",
                 )
 
-        # Check competitor keywords
         for pattern in self._competitor_patterns:
             match = pattern.search(text)
             if match:
@@ -165,7 +148,6 @@ class EventDetector:
                     keyword_category="competitor",
                 )
 
-        # Check custom keywords
         for pattern in self._custom_patterns:
             match = pattern.search(text)
             if match:

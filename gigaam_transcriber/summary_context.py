@@ -28,16 +28,7 @@ class SummaryLimits:
     output_tokens: int
 
     def text_budget(self, prompt: str, model: str, output: int) -> int:
-        """Return the budget left for source text after reserving completion.
-
-        Args:
-            prompt: System instructions.
-            model: Selected model name for token estimation.
-            output: Requested completion budget, including reasoning.
-
-        Returns:
-            Non-negative estimated source-token budget.
-        """
+        """Budget source text after reserving the prompt and output, including reasoning."""
         return max(
             0,
             min(self.input_tokens, self.context_tokens - output)
@@ -47,15 +38,7 @@ class SummaryLimits:
 
 
 def token_count(text: str, model: str) -> int:
-    """Estimate tokens with additional margin for non-native tokenizers.
-
-    Args:
-        text: Text to measure.
-        model: Model identifier.
-
-    Returns:
-        Conservative estimate, not a backend tokenizer guarantee.
-    """
+    """Estimate token usage with a margin for tokenizer differences."""
     try:
         try:
             encoding = tiktoken.encoding_for_model(model)
@@ -69,26 +52,11 @@ def token_count(text: str, model: str) -> int:
 
 
 def _positive(value: object) -> int:
-    """Accept only positive integer metadata values.
-
-    Args:
-        value: Untrusted metadata field.
-
-    Returns:
-        Positive integer, or zero for missing/invalid values.
-    """
     return value if type(value) is int and value > 0 else 0
 
 
 def _configured_limits(model: str) -> SummaryLimits | None:
-    """Read explicitly configured model limits.
-
-    Args:
-        model: Exact routing alias.
-
-    Returns:
-        Valid configured limits or None.
-    """
+    """Look up limits by exact routing alias."""
     try:
         configured = json.loads(os.getenv("SUMMARY_MODEL_LIMITS") or "{}")
         if not isinstance(configured, dict):
@@ -115,16 +83,7 @@ def _configured_limits(model: str) -> SummaryLimits | None:
 
 
 def _gateway_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | None:
-    """Read capabilities with the existing application key, never an admin key.
-
-    Args:
-        model: Exact routing group to resolve.
-        base_url: Configured OpenAI-compatible API URL.
-        api_key: Application's existing API credential.
-
-    Returns:
-        Minimum safe limits across returned deployments, or None.
-    """
+    """Find limits safe across deployments using the application key, never an admin key."""
     if not isinstance(base_url, str) or not isinstance(api_key, str):
         return None
     url = urlsplit(base_url)
@@ -144,8 +103,7 @@ def _gateway_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | 
     if path.endswith("/v1"):
         path = path[:-3]
     if path:
-        # LiteLLM serves /model/info at its root; under a path prefix the derived
-        # endpoint is a guess, so say where the probe goes.
+        # LiteLLM serves /model/info at the root, so a prefixed endpoint is a guess.
         logger.info("Summary model metadata: base_url path %r; probing %s/model/info", url.path, path)
     endpoint = urlunsplit((url.scheme, url.netloc, path + "/model/info", "", ""))
     try:
@@ -190,16 +148,7 @@ def _gateway_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | 
 
 
 def resolve_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | None:
-    """Resolve the summary strategy's safe capability envelope.
-
-    Args:
-        model: Selected model.
-        base_url: Provider API base URL.
-        api_key: Application credential.
-
-    Returns:
-        Configured/discovered limits or None to retain legacy behavior.
-    """
+    """Use the stricter configured or discovered limits, or None for legacy behavior."""
     strategy = (os.getenv("SUMMARY_STRATEGY") or "").strip().lower() or "auto"
     if strategy not in ("auto", "legacy"):
         logger.warning("Unknown SUMMARY_STRATEGY=%r; using auto", strategy)
@@ -217,15 +166,9 @@ def resolve_limits(model: str, base_url: str, api_key: str) -> SummaryLimits | N
 
 
 def split_bounded(text: str, budget: int, model: str) -> list[str]:
-    """Split without deleting source characters, preferring utterance boundaries.
+    """Split within the estimated token budget, preferring utterance boundaries.
 
-    Args:
-        text: Original transcript or partial evidence.
-        budget: Maximum estimated tokens in each piece.
-        model: Model identifier.
-
-    Returns:
-        Ordered pieces whose concatenation reproduces the original exactly.
+    Joining the chunks must reproduce the input exactly.
 
     Raises:
         ValueError: No positive budget or no character can fit.
@@ -243,11 +186,7 @@ def split_bounded(text: str, budget: int, model: str) -> list[str]:
     pending_count = 0
 
     def emit(unit: str) -> None:
-        """Emit a unit using bounded character splits when necessary.
-
-        Args:
-            unit: Source text to emit without character loss.
-        """
+        """Prefer a space near the cut point, falling back to a character boundary."""
         while unit:
             if token_count(unit, model) <= budget:
                 chunks.append(unit)
@@ -268,7 +207,7 @@ def split_bounded(text: str, budget: int, model: str) -> list[str]:
             unit = unit[lo:]
 
     def flush() -> None:
-        """Emit the pending chunk after checking its combined token count."""
+        """Recheck the joined text because token counts need not be additive."""
         nonlocal pending_count
         if pending:
             emit("".join(pending))

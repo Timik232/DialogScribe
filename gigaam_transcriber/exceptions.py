@@ -97,7 +97,7 @@ class AudioProcessingError(TranscriberError):
     ):
         self.file_path = file_path
         self.cause = cause
-        full_message = f"Ошибка обработки аудио"
+        full_message = "Ошибка обработки аудио"
         if file_path:
             full_message += f" ({file_path})"
         full_message += f": {message}"

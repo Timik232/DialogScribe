@@ -1,18 +1,6 @@
 import type { TranscriptionResult, TranscriptionSegment } from "../stores/transcription";
 
-/**
- * Presentation of the transcript fed to the summary LLM on the /analysis
- * page. The choice only changes the `text` sent to the summary job; the
- * stored transcript, chat, mindmap and insights keep using the plain text.
- *
- * Availability is derived from the transcript's actual segments, not from
- * `segments.length` alone: plain STT ("none" mode) synthesizes a single
- * segment spanning the whole recording, which must not offer timestamps.
- * When the store carries the explicit `synthetic_whole_file` indication it
- * decides; legacy payloads without it fall back to a conservative shape
- * check (one segment, 0..duration, no speaker, text identical to the full
- * transcript).
- */
+/** Layout affects only the summary input. A synthetic whole-file segment has no useful timing; older payloads need a shape check. */
 
 export type SummaryLayout = "plain" | "timestamps" | "diarization";
 
@@ -121,11 +109,7 @@ function displaySpeaker(
 	return typeof mapped === "string" && mapped.trim() !== "" ? mapped : seg.speaker;
 }
 
-/**
- * Build the `text` sent to the summary job for the chosen layout, preserving
- * utterance contents and order. Malformed or metadata-poor data falls back
- * to the plain text rather than inventing timestamps or speakers.
- */
+/** Fall back to plain text when metadata is missing; never invent timestamps or speakers. */
 export function formatSummaryInput(
 	result: TranscriptionResult | null | undefined,
 	layout: SummaryLayout | string | null | undefined,

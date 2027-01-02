@@ -1,19 +1,8 @@
-"""State machine of one Live ``pcm_stream_v2`` session (web side).
+"""Live pcm_stream_v2: per-source packet ordering, preview, commit and barriers.
 
-Owns everything that is specific to streaming: per-source sidecar sockets,
-packet validation (tag, contiguous sequence, length), the 10-packet queues,
-word numbering/time mapping, the 1 s commit loop and the pause/stop/resume
-barriers. The router supplies the transport callbacks, so this module has no
-FastAPI dependency.
-
-Failure policy: any violation (overflow, gap, provider error, sidecar loss,
-audio after a barrier) ends the session with an ``incomplete`` status. Already
-committed text stays valid; pending preview words are never committed, nothing
-is retried, dropped silently or spliced. The one exception is the idle timeout
-of a reserved socket that never carried audio: nothing is lost, it is reopened.
-
-Both sockets are held for the whole session by a keepalive task (``ping`` every
-``keepalive_interval`` on every socket that carried no audio since the last tick).
+A gap, overflow or provider failure marks the session incomplete. Keep committed
+words, never promote a preview. An idle socket that has not carried any audio
+can be reopened safely.
 """
 
 from __future__ import annotations
@@ -135,7 +124,6 @@ class LiveStreamSession:
         """Barriers still running; a finished one may linger until its done-callback runs."""
         return [task for task in self._barriers if not task.done()]
 
-    # ── lifecycle ──────────────────────────────────────────────
 
     async def start(self) -> None:
         """Open the first epoch; raises :class:`SidecarError` when refused."""
@@ -245,7 +233,7 @@ class LiveStreamSession:
         if pending is not None:
             raise pending
 
-    # ── audio in (receive loop; never blocks) ──────────────────
+    # audio in (receive loop; never blocks)
 
     def accept(self, source_name: str | None, audio: bytes) -> None:
         """Validate one binary frame ``[tag][u32 LE seq][PCM16LE]`` and queue it."""
@@ -309,7 +297,6 @@ class LiveStreamSession:
         except Exception as exc:  # noqa: BLE001 - any sender fault (incl. a refused reopen) is terminal
             self._fail("provider_error", f"source {source.tag}: {type(exc).__name__}: {exc}")
 
-    # ── words out (sidecar reader) ─────────────────────────────
 
     def _on_words(self, tag: int, words: list[dict[str, Any]]) -> None:
         """Renumber sidecar words and map them onto the session clock.
@@ -341,7 +328,6 @@ class LiveStreamSession:
         if preview:
             self._emit(PreviewMessage(source=tag, epoch=self.epoch, words=preview).model_dump())
 
-    # ── commit ─────────────────────────────────────────────────
 
     async def _commit_loop(self) -> None:
         while True:
@@ -396,7 +382,7 @@ class LiveStreamSession:
                     )
                     return
 
-    # ── control barriers (FIFO) ────────────────────────────────
+    # control barriers (FIFO)
 
     def submit(self, kind: str) -> None:
         """Queue ``pause``/``stop``/``resume`` behind any barrier already queued."""
@@ -470,7 +456,6 @@ class LiveStreamSession:
             source.epoch_samples = source.epoch_words = 0
             source.last_sidecar_n = None
 
-    # ── failure ────────────────────────────────────────────────
 
     def _stream_lost(self, tag: int, exc: SidecarError) -> None:
         """A sidecar socket died. Only the idle timeout of a never-used socket is survivable."""
